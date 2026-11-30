@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'backup_restore.dart';
 import 'bili_models.dart';
 import 'models.dart';
 
@@ -187,6 +188,7 @@ class FavoriteModel extends ChangeNotifier {
       _key,
       jsonEncode(_items.map((item) => item.toJson()).toList()),
     );
+    BackupRestore.scheduleBackup();
   }
 }
 

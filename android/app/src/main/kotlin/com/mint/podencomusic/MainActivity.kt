@@ -59,6 +59,7 @@ class MainActivity : AudioServiceActivity() {
                 when (call.method) {
                     "saveToMusic" -> handleSave(call, result)
                     "saveText" -> handleSaveText(call, result)
+                    "readText" -> handleReadText(call, result)
                     "listMusic" -> result.success(listMusic())
                     "hasPermission" -> result.success(hasStoragePermission())
                     "getFreeSpace" -> result.success(getFreeSpace())
@@ -258,6 +259,55 @@ class MainActivity : AudioServiceActivity() {
         } catch (e: Exception) {
             result.error("save_failed", e.message ?: "导出失败", null)
         }
+    }
+
+    /**
+     * 读回「下载/PodencoMusic」里的文本文件。存档快照冷启动恢复走这条。
+     * 找不到或读失败都回 null —— 上层按「没有快照」处理，不打断启动。
+     */
+    private fun handleReadText(call: MethodCall, result: MethodChannel.Result) {
+        val fileName = call.argument<String>("fileName")
+        if (fileName.isNullOrEmpty()) {
+            result.error("bad_args", "fileName 不能为空", null)
+            return
+        }
+        result.success(readTextFromDownloads(fileName))
+    }
+
+    private fun readTextFromDownloads(fileName: String): String? = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = MediaStore.Downloads.getContentUri(
+                MediaStore.VOLUME_EXTERNAL_PRIMARY,
+            )
+            val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER"
+            var found: String? = null
+            contentResolver.query(
+                collection,
+                arrayOf(MediaStore.Downloads._ID),
+                "${MediaStore.Downloads.RELATIVE_PATH}=? AND ${MediaStore.Downloads.DISPLAY_NAME}=?",
+                arrayOf("$relativePath/", fileName),
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToNext()) {
+                    val id = cursor.getLong(0)
+                    val uri = ContentUris.withAppendedId(collection, id)
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        found = input.bufferedReader(Charsets.UTF_8).readText()
+                    }
+                }
+            }
+            found
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                FOLDER,
+            )
+            val file = File(dir, fileName)
+            if (file.exists()) file.readText(Charsets.UTF_8) else null
+        }
+    } catch (_: Exception) {
+        null
     }
 
     private fun saveTextToDownloads(fileName: String, content: String): String {

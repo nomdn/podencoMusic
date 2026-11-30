@@ -17,6 +17,7 @@ import 'package:media_kit/media_kit.dart' show MediaKit;
 import 'package:window_manager/window_manager.dart';
 
 
+import 'backup_restore.dart';
 import 'downloader.dart';
 import 'bili_store.dart';
 import 'favorites_model.dart';
@@ -49,6 +50,11 @@ Future<void> main() async {
   // Web 上走 audioplayers + video_player，不加载 libmpv。
   if (!kIsWeb) MediaKit.ensureInitialized();
 
+
+  // 存档兜底：系统清掉应用数据时（更新回滚、卸载重装）先从公共目录的
+  // 快照把歌单/收藏/历史捞回来，再走正常的 load。本地存档还在则原样跳过。
+  // 快照写回后这里返回 true，下面的 load 会自动读到恢复出来的内容。
+  await BackupRestore.restoreIfNeeded();
 
   // 先把上次的队列/模式/音量读回来，再起界面 —— 这样首帧迷你条就是对的
   await playerModel.restore();

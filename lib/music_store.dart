@@ -52,6 +52,19 @@ class MusicStore {
     });
   }
 
+  /// 读回「下载/PodencoMusic」里的文本文件。存档快照用它做冷启动恢复。
+  /// 文件不存在或读失败都返回 null，调用方按「没有快照」处理。
+  static Future<String?> readText({required String fileName}) async {
+    if (!isSupported) return null;
+    try {
+      return await _channel.invokeMethod<String>('readText', {
+        'fileName': fileName,
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 已经存在 Music/PodencoMusic 里的文件名列表。
   /// 冷启动时用它把「已下载」标记恢复出来，不用请求网络。
   static Future<List<String>> list() async {

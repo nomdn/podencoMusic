@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'backup_restore.dart';
 import 'models.dart';
 
 /// 需要跨启动保留的东西：队列、播到第几首、模式、音量。
@@ -80,6 +81,7 @@ class PlayerStorage {
           'volume': snapshot.volume,
         }),
       );
+      BackupRestore.scheduleBackup();
     } catch (_) {
       // 写失败只影响下次启动的记忆，不影响当前播放
     }
@@ -134,6 +136,7 @@ class ProgressStorage {
           'progress': {for (final e in kept) e.key: e.value},
         }),
       );
+      BackupRestore.scheduleBackup();
     } catch (_) {
       // 写失败只影响下次能不能接着听，不影响当前播放
     }
@@ -173,6 +176,7 @@ class PlaylistStorage {
           'playlists': playlists.map((playlist) => playlist.toJson()).toList(),
         }),
       );
+      BackupRestore.scheduleBackup();
     } catch (_) {
       // 写失败只影响下次启动的记忆，不影响当前操作
     }
@@ -209,6 +213,7 @@ class HistoryStorage {
         _key,
         jsonEncode({'tracks': tracks.map((t) => t.toJson()).toList()}),
       );
+      BackupRestore.scheduleBackup();
     } catch (_) {
       // 写失败只影响下次启动的记忆，不影响当前操作
     }
@@ -237,6 +242,7 @@ class ApiConfigStorage {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_key, url.trim());
+      BackupRestore.scheduleBackup();
     } catch (_) {
       // 写失败只影响下次启动的记忆
     }
@@ -260,6 +266,7 @@ class UiStorage {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_sortKey, value);
+      BackupRestore.scheduleBackup();
     } catch (_) {
       // 写失败只影响下次启动的记忆
     }
