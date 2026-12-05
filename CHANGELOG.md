@@ -4,6 +4,11 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。条目按版本倒序排列。
 
+## [Unreleased]
+
+### Added
+- 下载格式可选 MP3 或 WAV。长按下载按钮（触屏）或右键点击（鼠标）可为这一首单独选格式；设置页新增「默认下载格式」，可选遵循源文件 / MP3 / WAV。塞壬每首歌只提供一种格式，选另一种时在本地用 LAME 转码：WAV→MP3 为 256kbps，MP3→WAV 解码成 PCM。网页版没有原生编解码库，会按源格式保存并提示；B站音轨是 M4A，不参与转换。
+
 ## [1.2.2] - 2026-11-30
 
 ### Fixed

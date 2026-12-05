@@ -8,7 +8,9 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 import 'audio_tags.dart';
+import 'audio_transcode.dart';
 import 'bili_api.dart';
+import 'download_format.dart';
 import 'disk_space.dart';
 import 'fmp4_remux.dart';
 import 'library.dart';
@@ -28,6 +30,7 @@ class DownloadState {
     this.progress = 0,
     this.path,
     this.error,
+    this.note,
   });
 
   final DownloadStatus status;
@@ -36,6 +39,10 @@ class DownloadState {
   final double progress;
   final String? path;
   final String? error;
+
+  /// 非失败、但用户该知道的偏差，例如网页端做不了转码、
+  /// 已经按源格式存下来了。
+  final String? note;
 
   bool get isQueued => status == DownloadStatus.queued;
   bool get isRunning => status == DownloadStatus.running;
@@ -235,7 +242,10 @@ class Downloader extends ChangeNotifier {
   }
 
   /// 下载一首歌，返回最终位置的路径 / URI；失败返回 null。
-  Future<String?> download(Track track) async {
+  ///
+  /// [format] 为 null 时用设置里的默认格式。传了具体格式（长按 / 右键
+  /// 下载按钮）就这一次生效，不改默认值。
+  Future<String?> download(Track track, {DownloadFormat? format}) async {
     final existing = _states[track.cid];
     // 进行中或已排队都拒绝重入 —— 排队中的歌在管理页取消后再点即可
     if (existing != null && (existing.isRunning || existing.isQueued)) {
@@ -266,7 +276,7 @@ class Downloader extends ChangeNotifier {
         return null;
       }
     }
-    return _downloadNow(track);
+    return _downloadNow(track, format ?? DownloadFormatStore.value);
   }
 
   /// 取消下载：排队中的直接移出，正在下的掐断传输流。
@@ -312,7 +322,7 @@ class Downloader extends ChangeNotifier {
           _publish(track.cid, const DownloadState());
           continue;
         }
-        await _downloadNow(track);
+        await _downloadNow(track, DownloadFormatStore.value);
       }
     } finally {
       _draining = false;
@@ -339,7 +349,7 @@ class Downloader extends ChangeNotifier {
     return '${(bytes / (1 << 20)).round()} MB';
   }
 
-  Future<String?> _downloadNow(Track track) async {
+  Future<String?> _downloadNow(Track track, DownloadFormat format) async {
     final cid = track.cid;
     _publish(cid, const DownloadState(status: DownloadStatus.running));
 
@@ -362,7 +372,28 @@ class Downloader extends ChangeNotifier {
         extension = _extensionOf(detail.sourceUrl);
         headers = null;
       }
-      final fileName = '${_stemFor(track)}$extension';
+
+      // 目标格式。塞壬一首歌只给一种格式（老歌 MP3、新歌 WAV），
+      // 要另一种就得本地转码；转不了的情况（网页端没有原生库、
+      // B站的 m4a 是 AAC）就按源格式存，并留一句说明。
+      String? note;
+      final convertedExtension = targetExtensionFor(
+        sourceExtension: extension,
+        format: format,
+        isBili: track.isBili,
+        transcodeSupported: !kIsWeb && AudioTranscode.isSupported,
+      );
+      if (convertedExtension == null &&
+          format.extension != null &&
+          format.extension != extension) {
+        note = kIsWeb
+            ? '网页版不支持转码，已按原始格式保存'
+            : track.isBili
+            ? 'B站音轨为 M4A，不参与格式转换，已按原始格式保存'
+            : '源格式 $extension 无法转换，已按原始格式保存';
+      }
+      final outputExtension = convertedExtension ?? extension;
+      final fileName = '${_stemFor(track)}$outputExtension';
       // B站 DASH 音轨是 fragmented MP4，落盘前必须重封装成标准 M4A，
       // 否则系统媒体库读不到时长，华为手表同步/解码都会失败。
       final needsRemux = track.isBili;
@@ -376,7 +407,7 @@ class Downloader extends ChangeNotifier {
           title: track.name,
           artist: track.artists.isEmpty ? 'B站' : track.artists.join(' / '),
         );
-      } else if (extension == '.mp3' || extension == '.wav') {
+      } else if (outputExtension == '.mp3' || outputExtension == '.wav') {
         try {
           tag = await _tagFor(track);
         } catch (e) {
@@ -401,7 +432,9 @@ class Downloader extends ChangeNotifier {
             ? await _saveToAndroidMusic(
                 sourceUrl: sourceUrl,
                 fileName: fileName,
-                mimeType: _mimeOf(extension),
+                mimeType: _mimeOf(outputExtension),
+                sourceExtension: extension,
+                convertTo: convertedExtension,
                 cid: cid,
                 tag: tag,
                 headers: headers,
@@ -410,6 +443,8 @@ class Downloader extends ChangeNotifier {
             : await _saveToFolder(
                 sourceUrl: sourceUrl,
                 fileName: fileName,
+                sourceExtension: extension,
+                convertTo: convertedExtension,
                 cid: cid,
                 tag: tag,
                 headers: headers,
@@ -424,6 +459,7 @@ class Downloader extends ChangeNotifier {
           status: DownloadStatus.done,
           progress: 1,
           path: location,
+          note: note,
         ),
       );
       return location;
@@ -555,17 +591,37 @@ class Downloader extends ChangeNotifier {
     required String sourceUrl,
     required String fileName,
     required String mimeType,
+    required String sourceExtension,
+    required String? convertTo,
     required String cid,
     AudioTag? tag,
     Map<String, String>? headers,
     required bool needsRemux,
   }) async {
     final tempDir = await getTemporaryDirectory();
-    final temp = File('${tempDir.path}${Platform.pathSeparator}$fileName');
+    final outputExtension = convertTo ?? sourceExtension;
+    final stem = fileName.substring(0, fileName.length - outputExtension.length);
+    final raw = File('${tempDir.path}${Platform.pathSeparator}$stem$sourceExtension');
+    File? converted;
+    var temp = raw;
 
     try {
-      await _streamTo(sourceUrl, temp, cid, headers: headers);
-      if (needsRemux) await _normalizeBiliFile(temp, tag: tag);
+      await _streamTo(sourceUrl, raw, cid, headers: headers);
+      if (needsRemux) await _normalizeBiliFile(raw, tag: tag);
+      // 格式不一致就在临时目录里转好再入库 —— MediaStore 那边只管
+      // 拿到一个成品文件，不关心它是怎么来的。
+      if (convertTo != null) {
+        converted = File(
+          '${tempDir.path}${Platform.pathSeparator}$stem$convertTo',
+        );
+        await AudioTranscode.convert(
+          raw.path,
+          outputPath: converted.path,
+          onProgress: (progress) => _publishProgress(cid, progress),
+          isCancelled: () => _cancelRequested.contains(cid),
+        );
+        temp = converted;
+      }
       // MediaStore 拷贝前把标签写进临时文件，入库的才是带元数据的版本。
       // B站 M4A 的 ilst 已在 remux 时写入，_embedTags 对它不做任何事。
       //
@@ -588,9 +644,12 @@ class Downloader extends ChangeNotifier {
       return location;
     } finally {
       // 成败都清掉，不然缓存目录会越攒越大
-      try {
-        if (await temp.exists()) await temp.delete();
-      } catch (_) {}
+      for (final file in [raw, converted]) {
+        if (file == null) continue;
+        try {
+          if (await file.exists()) await file.delete();
+        } catch (_) {}
+      }
     }
   }
 
@@ -599,6 +658,8 @@ class Downloader extends ChangeNotifier {
   Future<String> _saveToFolder({
     required String sourceUrl,
     required String fileName,
+    required String sourceExtension,
+    required String? convertTo,
     required String cid,
     AudioTag? tag,
     Map<String, String>? headers,
@@ -613,20 +674,37 @@ class Downloader extends ChangeNotifier {
     }
 
     final part = File('${target.path}.part');
+    // 转码时先落一个 .conv 中间文件，成功了再改名；
+    // 半截的中间文件绝不能改名成正式文件。
+    File? convertedFile;
+    var produced = part;
     try {
       await _streamTo(sourceUrl, part, cid, headers: headers);
       if (await part.length() < 64 * 1024) {
         throw const SirenException('归档失败：文件不完整');
       }
       if (needsRemux) await _normalizeBiliFile(part, tag: tag);
-      await part.rename(target.path);
+      if (convertTo != null) {
+        convertedFile = File('${target.path}.conv$convertTo');
+        await AudioTranscode.convert(
+          part.path,
+          outputPath: convertedFile.path,
+          onProgress: (progress) => _publishProgress(cid, progress),
+          isCancelled: () => _cancelRequested.contains(cid),
+        );
+        produced = convertedFile;
+      }
+      await produced.rename(target.path);
       // 改完名再写元数据：标签嵌入失败时，删掉的应该是原音频而不是标签
       await _embedTags(target, tag, fileName);
       return target.path;
     } catch (e) {
-      try {
-        if (await part.exists()) await part.delete();
-      } catch (_) {}
+      for (final file in [part, convertedFile]) {
+        if (file == null) continue;
+        try {
+          if (await file.exists()) await file.delete();
+        } catch (_) {}
+      }
       rethrow;
     }
   }

@@ -77,6 +77,10 @@ dependencies:
   # 弹幕渲染：普通/高级弹幕都在 BiliDanmakuOverlay 里用 CustomPainter 自绘，
   # 位置是视频 position 的纯函数，只有一条时间基准，不存在逻辑时钟漂移。
   flutter_skill: ^0.9.37
+
+  # 下载格式转换用的 MP3 编解码器。LAME 源码随包编译进原生库
+  # （Android / Windows / Linux），不依赖系统 ffmpeg。
+  flutter_lame: ^1.0.3
 dev_dependencies:
   flutter_test:
     sdk: flutter

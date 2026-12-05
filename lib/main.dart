@@ -18,6 +18,7 @@ import 'package:window_manager/window_manager.dart';
 
 
 import 'backup_restore.dart';
+import 'download_format.dart';
 import 'downloader.dart';
 import 'bili_store.dart';
 import 'favorites_model.dart';
@@ -70,6 +71,9 @@ Future<void> main() async {
 
   // 接口代理地址（设置页可改）：在首次网络请求之前生效
   SirenApi.host = await ApiConfigStorage.load();
+
+  // 默认下载格式（遵循源文件 / MP3 / WAV）。下载按钮点一下就用它
+  await DownloadFormatStore.load();
 
   // 扫一遍下载目录，把已经下过的歌记下来。这个可以慢慢来，不阻塞启动。
   unawaited(downloader.scanExisting());

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 
 import '../bili_api.dart';
 import '../bili_store.dart';
+import '../download_format.dart';
 import '../downloader.dart';
 import '../music_store.dart';
 import '../siren_api.dart';
@@ -72,6 +73,43 @@ class _SettingsPageState extends State<SettingsPage> {
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  /// 默认下载格式。列表里点选，值写进 [DownloadFormatStore]，
+  /// 设置页和下载按钮都通过 notifier 立即跟着变。
+  Future<void> _pickDownloadFormat() async {
+    final choice = await showDialog<DownloadFormat>(
+      context: context,
+      builder: (dialogContext) {
+        final theme = Theme.of(dialogContext);
+        return SimpleDialog(
+          title: const Text('默认下载格式'),
+          children: [
+            for (final format in DownloadFormat.values)
+              ListTile(
+                leading: Icon(switch (format) {
+                  DownloadFormat.source => Icons.file_present_outlined,
+                  DownloadFormat.mp3 => Icons.audiotrack,
+                  DownloadFormat.wav => Icons.graphic_eq,
+                }),
+                title: Text(format.label),
+                subtitle: Text(
+                  format.description,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                trailing: format == DownloadFormatStore.value
+                    ? Icon(Icons.check, color: theme.colorScheme.primary)
+                    : null,
+                onTap: () => Navigator.of(dialogContext).pop(format),
+              ),
+          ],
+        );
+      },
+    );
+    if (choice == null) return;
+    await DownloadFormatStore.set(choice);
   }
 
   Future<void> _loadStorage() async {
@@ -472,6 +510,24 @@ class _SettingsPageState extends State<SettingsPage> {
                 ],
               );
             },
+          ),
+          const SizedBox(height: 24),
+          Text('下载', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 4),
+          ValueListenableBuilder<DownloadFormat>(
+            valueListenable: DownloadFormatStore.notifier,
+            builder: (context, format, _) => ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.audio_file_outlined),
+              title: const Text('默认下载格式'),
+              subtitle: Text(
+                kIsWeb
+                    ? '${format.label} · 网页版不支持转码，实际按源格式保存'
+                    : '${format.label} · ${format.description}',
+              ),
+              trailing: const Icon(Icons.chevron_right, size: 20),
+              onTap: _pickDownloadFormat,
+            ),
           ),
           // 存储管理只在原生平台有意义：Web 上没有本地文件系统，
           // 封面走浏览器 HTTP 缓存、下载走 File System Access 写进用户自选目录，

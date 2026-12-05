@@ -4,10 +4,12 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 
 import '../bili_api.dart';
+import '../download_format.dart';
 import '../downloader.dart';
 import '../models.dart';
 import '../music_store.dart';
 import '../web_download.dart';
+import 'download_format_sheet.dart';
 
 /// 单曲下载按钮。四种状态：未下载 / 排队（时钟）/ 下载中（进度环）/ 已下载（对勾）。
 class DownloadButton extends StatelessWidget {
@@ -66,7 +68,7 @@ class DownloadButton extends StatelessWidget {
         final done = state.isDone || downloader.isDownloaded(track);
         final queued = state.isQueued;
 
-        return IconButton(
+        final button = IconButton(
           // 排队中的歌点了没反应（download 会拒绝重入），干脆禁用
           onPressed: queued ? null : () => _start(context),
           iconSize: iconSize,
@@ -79,35 +81,59 @@ class DownloadButton extends StatelessWidget {
           ),
           color: done ? scheme.primary : null,
           tooltip: done
-              ? '已在本地'
+              ? '已在本地（长按 / 右键可另存其它格式）'
               : queued
                   ? '排队中'
-                  : '下载',
+                  : '下载（长按或右键选择格式）',
+        );
+
+        // 点击 = 按默认格式下载；长按（触屏）/ 右键（鼠标）弹格式选择。
+        // IconButton 自己不认这两种手势，包一层 GestureDetector 不会抢走点击。
+        return GestureDetector(
+          onLongPress: queued ? null : () => _pickFormat(context),
+          onSecondaryTap: queued ? null : () => _pickFormat(context),
+          child: button,
         );
       },
     );
   }
 
-  Future<void> _start(BuildContext context) async {
+  /// 长按 / 右键：选这一次要用什么格式，不影响设置里的默认值。
+  Future<void> _pickFormat(BuildContext context) async {
+    final choice = await showDownloadFormatSheet(
+      context,
+      trackName: track.name.isEmpty ? '未命名曲目' : track.name,
+    );
+    if (choice == null || !context.mounted) return;
+    await _start(context, format: choice);
+  }
+
+  Future<void> _start(BuildContext context, {DownloadFormat? format}) async {
     final messenger = ScaffoldMessenger.of(context);
 
-    // 已经下过了，点一下就只是把路径再报一遍
-    if (downloader.stateOf(track.cid).isDone) {
+    // 已经下过了、而且是走默认格式点的，就只是把路径再报一遍。
+    // 明确指定了格式时不走这条 —— 用户可能就是想要另一种格式的副本。
+    if (format == null && downloader.stateOf(track.cid).isDone) {
       final path = downloader.stateOf(track.cid).path;
       _toastSaved(messenger, path ?? '');
       return;
     }
 
-    final path = await downloader.download(track);
+    final path = await downloader.download(track, format: format);
     if (path == null) {
-      final error = downloader.stateOf(track.cid).error ?? '音轨归档失败';
+      final state = downloader.stateOf(track.cid);
+      final error = state.error ?? '音轨归档失败';
       messenger.showSnackBar(SnackBar(content: Text(error)));
       return;
     }
-    _toastSaved(messenger, path);
+    _toastSaved(messenger, path, note: downloader.stateOf(track.cid).note);
   }
 
-  void _toastSaved(ScaffoldMessengerState messenger, String path) {
+  void _toastSaved(
+    ScaffoldMessengerState messenger,
+    String path, {
+    String? note,
+  }) {
     // Web 的「path」其实是落进授权目录的文件名，说法得跟着变
     final message = kIsWeb
         ? '已归档至授权下载目录：$path'
@@ -118,8 +144,8 @@ class DownloadButton extends StatelessWidget {
     messenger.hideCurrentSnackBar();
     messenger.showSnackBar(
       SnackBar(
-        content: Text(message),
-        duration: const Duration(seconds: 6),
+        content: Text(note == null ? message : '$message\n$note'),
+        duration: Duration(seconds: note == null ? 6 : 9),
         action: _canOpenFolder
             ? SnackBarAction(
                 label: '打开归档目录',
