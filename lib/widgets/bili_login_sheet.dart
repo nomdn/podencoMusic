@@ -6,6 +6,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../bili_api.dart';
 import '../bili_store.dart';
+import '../bili_web_login.dart';
 
 /// 扫码登录哔哩哔哩。
 ///
@@ -42,6 +43,9 @@ class _LoginSheetState extends State<_LoginSheet> {
 
   /// 正在换新二维码。防止「过期」在连着的两轮轮询里被处理两次。
   bool _refreshing = false;
+
+  /// 网页登录失败的原因。和 Cookie 表单的错误分开，免得一个改另一个看着变。
+  String? _webError;
 
   /// 当前二维码的生成时间与上一次轮询码，用于「还没扫但快到期」时提前换一张。
   DateTime? _qrAt;
@@ -90,6 +94,52 @@ class _LoginSheetState extends State<_LoginSheet> {
     }
   }
 
+  /// 网页登录：拉起系统 WebView，登录成功后拿回 Cookie 走同一条校验。
+  ///
+  /// 期间把二维码轮询停掉 —— 用户眼睛在浏览器里，后台再每 2 秒问一次
+  /// 扫码状态纯属浪费请求。无论成败，回来都重新开一张码。
+  Future<void> _openWebLogin() async {
+    _poll?.cancel();
+    setState(() {
+      _submitting = true;
+      _webError = null;
+    });
+
+    String? raw;
+    try {
+      raw = await BiliWebLogin.open();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _webError = e is BiliException ? e.message : '网页登录失败：$e';
+      });
+      await _start();
+      return;
+    }
+
+    if (raw == null || raw.isEmpty) {
+      // 用户关掉了登录页：不是错误，继续扫码
+      if (!mounted) return;
+      setState(() => _submitting = false);
+      await _start(note: '已关闭登录页，可继续扫码');
+      return;
+    }
+
+    try {
+      await BiliApi.loginWithCookie(raw);
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _webError = e is BiliException ? e.message : '登录失败：$e';
+      });
+      await _start(note: '网页登录未成功，可继续扫码');
+    }
+  }
+
   Future<void> _start({String? note}) async {
     _poll?.cancel();
     _lastCode = -1;
@@ -97,6 +147,7 @@ class _LoginSheetState extends State<_LoginSheet> {
       _qr = null;
       _qrAt = null;
       _failed = false;
+      _webError = null;
       _status = note ?? '正在建立登录通讯…';
     });
 
@@ -133,7 +184,9 @@ class _LoginSheetState extends State<_LoginSheet> {
         // 还没扫、码又快到 3 分钟有效期了，就提前换一张。
         // 只看「未扫码」这个状态：用户已经在手机上点了确认（86090）时
         // 绝不能换码，否则那一轮确认就白点了。
-        final age = _qrAt == null ? 0 : DateTime.now().difference(_qrAt!).inSeconds;
+        final age = _qrAt == null
+            ? 0
+            : DateTime.now().difference(_qrAt!).inSeconds;
         if (age >= 150 && _lastCode == 86101 && !_refreshing) {
           timer.cancel();
           unawaited(_autoRefresh());
@@ -245,6 +298,24 @@ class _LoginSheetState extends State<_LoginSheet> {
                 icon: const Icon(Icons.refresh),
                 label: const Text('刷新二维码'),
               ),
+              // 安卓上多给一条「应用内网页登录」：不用掏手机扫码，
+              // 手机号 / 短信验证码都能用。桌面端没有内嵌浏览器，不显示。
+              if (BiliWebLogin.isSupported) ...[
+                TextButton.icon(
+                  onPressed: _submitting ? null : _openWebLogin,
+                  icon: const Icon(Icons.public),
+                  label: const Text('在应用内网页登录'),
+                ),
+                if (_webError != null)
+                  Text(
+                    _webError!,
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.error,
+                      height: 1.5,
+                    ),
+                  ),
+              ],
               const Divider(height: 24),
               if (!_cookieMode)
                 TextButton.icon(

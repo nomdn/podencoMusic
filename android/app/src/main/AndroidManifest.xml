@@ -64,6 +64,16 @@
             </intent-filter>
         </activity>
 
+        <!-- 网页登录：用系统 WebView 走 B站官方登录页，登录成功回传 Cookie。
+             exported=false：只由本应用 MainActivity 拉起，外部不可调。
+             单独的 light 主题：登录页本身是浅色的，跟着深色主题走会闪一下白 -->
+        <activity
+            android:name=".BiliLoginActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar"
+            android:configChanges="orientation|keyboardHidden|screenSize|smallestScreenSize|screenLayout|density|uiMode"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- audio_service：媒体前台服务（MediaBrowserService 供系统 / 灵动岛胶囊绑定）
              与线控接收器（耳机 / 蓝牙按键）。类来自 audio_service 库，lint 误报忽略 -->
         <service

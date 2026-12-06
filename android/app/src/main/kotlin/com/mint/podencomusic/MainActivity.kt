@@ -51,6 +51,9 @@ class MainActivity : AudioServiceActivity() {
     /** 等用户在 Shizuku 授权框点完后要回话的通道结果 */
     private var pendingShizukuResult: MethodChannel.Result? = null
 
+    /** 等网页登录页返回 Cookie 的通道结果 */
+    private var pendingBiliLogin: MethodChannel.Result? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
@@ -96,6 +99,27 @@ class MainActivity : AudioServiceActivity() {
                 }
             }
 
+        // B站网页登录：拉起独立 WebView 页面，登录成功后回传整串 Cookie。
+        // 不引第三方 WebView 插件，登录页走原生 Activity（见 BiliLoginActivity）。
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, BILI_LOGIN_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "login" -> {
+                        if (pendingBiliLogin != null) {
+                            result.error("busy", "登录页已经打开了", null)
+                            return@setMethodCallHandler
+                        }
+                        pendingBiliLogin = result
+                        startActivityForResult(
+                            Intent(this, BiliLoginActivity::class.java),
+                            REQUEST_BILI_LOGIN,
+                        )
+                    }
+                    "isSupported" -> result.success(true)
+                    else -> result.notImplemented()
+                }
+            }
+
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
     }
 
@@ -134,6 +158,21 @@ class MainActivity : AudioServiceActivity() {
             // API 23 以下是安装时授权，直接写
             runSave(job)
         }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_BILI_LOGIN) {
+            val pending = pendingBiliLogin
+            pendingBiliLogin = null
+            // 用户点「关闭」或返回键：resultCode 是 CANCELED，回 null 让 Dart 侧
+            // 知道是主动放弃，而不是登录失败（两者提示语不同）
+            pending?.success(
+                if (resultCode == RESULT_OK) data?.getStringExtra(BiliLoginActivity.EXTRA_COOKIE)
+                else null,
+            )
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onRequestPermissionsResult(
@@ -607,9 +646,11 @@ class MainActivity : AudioServiceActivity() {
 
     companion object {
         private const val CHANNEL = "com.mint.podencomusic/storage"
+        private const val BILI_LOGIN_CHANNEL = "com.mint.podencomusic/bili_login"
         private const val REQUEST_WRITE = 4001
         private const val REQUEST_NOTIFICATIONS = 4002
         private const val REQUEST_SHIZUKU = 4003
+        private const val REQUEST_BILI_LOGIN = 4004
         private const val FOLDER = "PodencoMusic"
 
         /** OriginOS 原子随身听音源白名单的 settings key（system 表） */
