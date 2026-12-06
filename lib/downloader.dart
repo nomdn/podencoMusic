@@ -750,6 +750,27 @@ class Downloader extends ChangeNotifier {
       break;
     }
 
+    // 歌词：/song/{cid} 里带 lyricUrl，纯音乐和老歌可能是 null。
+    // 拉取失败只丢歌词，不能拖累整个下载。
+    String? lyricsText;
+    List<AudioLyricLine>? syncLyrics;
+    try {
+      final detail = await SirenApi.songDetail(track.cid);
+      final lyricUrl = detail.lyricUrl;
+      if (lyricUrl != null && lyricUrl.isNotEmpty) {
+        final lines = await SirenApi.lyric(lyricUrl);
+        if (lines.isNotEmpty) {
+          lyricsText = _lrcOf(lines);
+          syncLyrics = [
+            for (final line in lines)
+              AudioLyricLine(line.time.inMilliseconds, line.text),
+          ];
+        }
+      }
+    } catch (e) {
+      debugPrint('[download] 歌词获取失败（仅影响歌词标签）：$e');
+    }
+
     return AudioTag(
       title: track.name,
       artist: track.artists.isEmpty ? '塞壬唱片-MSR' : track.artists.join(' / '),
@@ -757,7 +778,23 @@ class Downloader extends ChangeNotifier {
       trackNumberText: trackNo,
       coverBytes: cover,
       coverMime: mime,
+      lyrics: lyricsText,
+      syncLyrics: syncLyrics,
     );
+  }
+
+  /// 把解析后的歌词重新拼成 LRC 文本（USLT 用）。
+  /// 时间标签用 `[mm:ss.xx]`，与塞壬原始格式一致，播放器认得。
+  static String _lrcOf(List<LyricLine> lines) {
+    final buffer = StringBuffer();
+    for (final line in lines) {
+      final ms = line.time.inMilliseconds;
+      final minutes = (ms ~/ 60000).toString().padLeft(2, '0');
+      final seconds = ((ms ~/ 1000) % 60).toString().padLeft(2, '0');
+      final hundredths = ((ms % 1000) ~/ 10).toString().padLeft(2, '0');
+      buffer.writeln('[$minutes:$seconds.$hundredths]${line.text}');
+    }
+    return buffer.toString();
   }
 
   /// 按扩展名把标签写进音频文件。任何失败都只丢标签、不丢文件。

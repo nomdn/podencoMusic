@@ -22,6 +22,8 @@ class AudioTag {
     this.trackNumberText,
     this.coverBytes,
     this.coverMime = 'image/jpeg',
+    this.lyrics,
+    this.syncLyrics,
   });
 
   final String title;
@@ -38,6 +40,25 @@ class AudioTag {
 
   /// 封面的 MIME（按文件魔数判断，写入 APIC 时用）。
   final String coverMime;
+
+  /// 完整 LRC 文本（含 `[mm:ss.xx]` 时间标签），写进 USLT 帧。
+  /// 绝大多数播放器只认这一帧，把它当纯文本歌词显示。
+  final String? lyrics;
+
+  /// 逐行时间轴。原本要写进 SYLT 帧，但实测与 USLT 并存会让 vivo 内置音乐
+  /// 判定文件不可播放（见 `_writeSyncLyrics`），因此保留数据、默认不落盘。
+  final List<AudioLyricLine>? syncLyrics;
+}
+
+/// 歌词的一行：毫秒时间戳 + 文本。
+///
+/// 不复用 models.dart 的 LyricLine，是为了让这个文件保持零依赖 ——
+/// 标签写入不需要知道播放器那一层的任何东西。
+class AudioLyricLine {
+  const AudioLyricLine(this.timeMs, this.text);
+
+  final int timeMs;
+  final String text;
 }
 
 /// 组装完整的 ID3v2.3 字节（含 10 字节文件头）。
@@ -56,6 +77,14 @@ Uint8List buildId3v2(AudioTag tag) {
   final cover = tag.coverBytes;
   if (cover != null && cover.isNotEmpty) {
     frames.add(_apicFrame(cover, tag.coverMime));
+  }
+  final lyrics = tag.lyrics;
+  if (lyrics != null && lyrics.trim().isNotEmpty) {
+    frames.add(_usltFrame(lyrics));
+  }
+  final syncLyrics = tag.syncLyrics;
+  if (_writeSyncLyrics && syncLyrics != null && syncLyrics.isNotEmpty) {
+    frames.add(_syltFrame(syncLyrics));
   }
 
   final payload = frames.toBytes();
@@ -340,6 +369,73 @@ Uint8List _apicFrame(Uint8List image, String mime) {
   payload.add(image);
   return _frame('APIC', payload.toBytes());
 }
+
+/// 是否额外写 SYLT 同步歌词帧。**默认关闭** —— 不是没实现，是实测不能开。
+///
+/// 同一首 MP3（10,140,478 字节，封面 306KB）做四组对照，用 vivo 内置音乐播放：
+///   · 只有 USLT（标签 312,084）→ 正常播放
+///   · 只有 SYLT（310,670）      → 正常播放
+///   · USLT + SYLT（316,516）    → 判定文件不可播放
+/// 音频段字节级一致（SHA-256 相同），所以是标签组合把解析器搞崩了：
+/// 两个扩展帧各自都在末尾时无害，一起出现时后者被算错偏移，整条帧链失效。
+/// 单纯 USLT 已经能覆盖绝大多数播放器的歌词显示，逐行高亮不值得拿“能不能放”去换。
+const _writeSyncLyrics = false;
+
+/// USLT 非同步歌词帧：编码标记 + 语言(3) + 内容描述符(空) + 歌词正文。
+///
+/// 正文放完整的 LRC 原文 —— 时间标签原样保留，认得 `[mm:ss.xx]` 的
+/// 播放器能自己滚动，认不得的至少能看到全部歌词文本。
+Uint8List _usltFrame(String lyrics) {
+  final payload = BytesBuilder();
+  payload.add([0x01]); // UTF-16
+  payload.add(ascii.encode(_lang)); // ISO-639-2 语言码
+  payload.add(_utf16WithBom('')); // 内容描述符：空（只有一首歌词）
+  payload.add(_utf16WithBom(_normalizeLrc(lyrics)));
+  return _frame('USLT', payload.toBytes());
+}
+
+/// SYLT 同步歌词帧：编码 + 语言 + 时间戳格式(2=毫秒) + 内容类型(1=歌词)
+/// + 描述符(空)，随后每行是「文本(0 结尾) + 4 字节大端毫秒时间」。
+///
+/// 结构与 USLT 无关，但两者同时出现会让部分设备的 ID3 解析器算错帧偏移，
+/// 所以默认不写（`_writeSyncLyrics = false`）。函数保留，验证过某设备可用
+/// 时把开关打开即可。
+Uint8List _syltFrame(List<AudioLyricLine> lines) {
+  final payload = BytesBuilder();
+  payload.add([0x01]); // UTF-16
+  payload.add(ascii.encode(_lang));
+  payload.add([0x02]); // 时间戳格式：2 = 毫秒
+  payload.add([0x01]); // 内容类型：1 = 歌词
+  payload.add(_utf16WithBom('')); // 内容描述符
+  for (final line in lines) {
+    final text = line.text.trim();
+    if (text.isEmpty) continue;
+    payload.add(_utf16WithBom(text));
+    payload.add(_be32(line.timeMs < 0 ? 0 : line.timeMs));
+  }
+  return _frame('SYLT', payload.toBytes());
+}
+
+/// 歌词语言统一标 chi：塞壬曲库里的歌词基本都是中文，
+/// 个别英文歌标 chi 也只是给播放器一个默认语言，不影响显示。
+const _lang = 'chi';
+
+/// 把各平台的换行统一成 \n，去掉行尾空白，末尾补一个换行。
+String _normalizeLrc(String raw) {
+  final lines = raw
+      .split(RegExp(r'\r\n|\r|\n'))
+      .map((line) => line.trimRight())
+      .where((line) => line.trimLeft().isNotEmpty)
+      .toList();
+  return lines.isEmpty ? '' : '${lines.join('\n')}\n';
+}
+
+Uint8List _be32(int v) => Uint8List.fromList([
+  (v >> 24) & 0xFF,
+  (v >> 16) & 0xFF,
+  (v >> 8) & 0xFF,
+  v & 0xFF,
+]);
 
 /// ID3v2.3 的标签长度用 syncsafe 编码（每字节最高位恒 0）。
 Uint8List _syncsafe(int size) => Uint8List.fromList([
