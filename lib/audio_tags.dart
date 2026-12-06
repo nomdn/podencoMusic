@@ -3,15 +3,17 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'ansi_encode.dart';
+
 /// 音频元数据（ID3v2.3）写入。下载完成后把歌名 / 艺人 / 专辑 /
 /// 曲目号 / 专辑封面写进音频文件，音乐播放器和文件管理器才能
 /// 认出这是哪首歌、显示封面。
 ///
 /// 两种载体：
 ///   MP3 → 文件头部的 ID3v2.3 标签（业界标准，所有播放器都认）
-///   WAV → RIFF `id3 ` 附加块（文件尾追加 + 修正 RIFF 长度字段；
-///         foobar2000 / VLC / MusicBee 认它，Windows 资源管理器
-///         只认 RIFF INFO —— 这是 WAV 格式本身没有统一解法的坑）
+///   WAV → RIFF `LIST/INFO` + `id3 ` 附加块。两份都要写，因为读的一方
+///         各认各的：Windows 资源管理器只认 INFO（且按系统 ANSI 解码），
+///         ffmpeg / VLC 等认 `id3 ` 块（UTF-16，完整保真）。
 ///
 /// 文本帧一律 UTF-16 + BOM：塞壬歌名大量中文，ISO-8859-1 装不下。
 class AudioTag {
@@ -190,8 +192,9 @@ class _WavChunk {
 ///   · `id3 ` 块是安卓系播放器的常见做法，和 MP3 那份 ID3v2.3 是同一批字节。
 ///
 /// 块 ID 用小写 `id3 `、不要写 ID3v1 尾标签：实测大写 `ID3 ` 与尾部 128
-/// 字节的 ID3v1 都会让手表再次判成「无法播放」。INFO 文本保持 UTF-8，
-/// 改成 UTF-16LE 同样播不出来。
+/// 字节的 ID3v1 都会让手表再次判成「无法播放」。INFO 文本写成 UTF-16LE
+/// 同样播不出来（手表只吃单字节文本），所以 INFO 走系统 ANSI —— 见
+/// [_riffInfoChunk]。
 Future<void> writeWavTags(File file, AudioTag tag) async {
   final total = await file.length();
   final chunks = <_WavChunk>[];
@@ -288,11 +291,22 @@ Future<void> writeWavTags(File file, AudioTag tag) async {
   }
 }
 
+/// INFO 子块的文本字节，公开出来给测试断言各平台的编码结果。
+Uint8List riffInfoTextBytes(String value) =>
+    encodeAnsi(value) ?? utf8.encode(value);
+
 /// 把 AudioTag 拼成 RIFF 的 `LIST`/`INFO` 块；没有任何可用字段时返回 null。
 ///
 /// 子块格式：4 字节 ID + 4 字节 LE 长度 + 以 0 结尾的字符串，奇数长度补 pad。
-/// 文本按 UTF-8 写 —— INFO 名义上是 ANSI，但塞壬大量中文，写 GBK 只会更糟；
-/// 读得懂 UTF-8 的解析器能正确显示，读不懂的至少 ASCII 部分还在。
+///
+/// 文本编码**分平台**：
+///   · Windows —— 系统 ANSI 代码页（中文系统即 GBK）。资源管理器按 ANSI
+///     解码 INFO，写 UTF-8 会显示成「鍗堝閽熸暡…」。实测四种组合后定的：
+///     UTF-8 乱码、GBK 正常、只有 id3 块时资源管理器什么都不显示。
+///   · 其它平台 —— UTF-8。ffmpeg / VLC 读 INFO 就是按 UTF-8。
+///
+/// `id3 ` 块里的 UTF-16 那份才是完整保真的主副本（见 [buildId3v2]），
+/// INFO 只是给文件管理器看的副本，所以这里允许装不下的字符变成 `?`。
 Uint8List? _riffInfoChunk(AudioTag tag) {
   final subs = BytesBuilder();
   var count = 0;
@@ -300,7 +314,7 @@ Uint8List? _riffInfoChunk(AudioTag tag) {
   void add(String id, String value) {
     final v = value.trim();
     if (v.isEmpty) return;
-    final body = <int>[...utf8.encode(v), 0x00];
+    final body = <int>[...riffInfoTextBytes(v), 0x00];
     subs.add(ascii.encode(id));
     subs.add(_le32(body.length));
     subs.add(body);
