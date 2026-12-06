@@ -94,7 +94,8 @@ class _LoginSheetState extends State<_LoginSheet> {
     }
   }
 
-  /// 网页登录：拉起系统 WebView，登录成功后拿回 Cookie 走同一条校验。
+  /// 网页登录：开一个内嵌浏览器的窗口打开 B站登录页，登录成功后拿回
+  /// Cookie 走同一条校验。
   ///
   /// 期间把二维码轮询停掉 —— 用户眼睛在浏览器里，后台再每 2 秒问一次
   /// 扫码状态纯属浪费请求。无论成败，回来都重新开一张码。
@@ -298,8 +299,9 @@ class _LoginSheetState extends State<_LoginSheet> {
                 icon: const Icon(Icons.refresh),
                 label: const Text('刷新二维码'),
               ),
-              // 安卓上多给一条「应用内网页登录」：不用掏手机扫码，
-              // 手机号 / 短信验证码都能用。桌面端没有内嵌浏览器，不显示。
+              // 多给一条「应用内网页登录」：不用掏手机扫码，手机号 / 短信
+              // 验证码都能用。Android 走系统 WebView，Windows 走 runner 里
+              // 嵌的 WebView2；其它平台没有内嵌浏览器，不显示。
               if (BiliWebLogin.isSupported) ...[
                 TextButton.icon(
                   onPressed: _submitting ? null : _openWebLogin,

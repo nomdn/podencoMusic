@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../bili_api.dart';
 import '../bili_models.dart';
 import '../bili_store.dart';
+import 'copyable_text.dart';
 
 /// 视频评论区的浏览 + 发送。
 ///
@@ -16,12 +17,22 @@ class BiliReplySection extends StatefulWidget {
   final String bvid;
 
   @override
-  State<BiliReplySection> createState() => _BiliReplySectionState();
+  State<BiliReplySection> createState() => BiliReplySectionState();
 }
 
-class _BiliReplySectionState extends State<BiliReplySection> {
+/// 公开的 State，是为了让视频页通过 GlobalKey 驱动「滚到底自动翻页」。
+/// 评论区本身不是滚动源（它挂在视频页的 SingleChildScrollView 里），
+/// 收不到 ScrollNotification，只能由外层把「快到底了」这个消息递进来。
+class BiliReplySectionState extends State<BiliReplySection> {
   final _input = TextEditingController();
   final List<BiliReply> _replies = [];
+
+  /// 本次进入页面后自己发过的评论。
+  ///
+  /// 评论列表第一页是按热度排的，刚发的那条一定落在末尾甚至第二页，
+  /// 所以发完不能靠「重新拉第一页」来让它出现 —— 只能本地插一条，
+  /// 并且刷新时也留着，不然用户点一下刷新自己的评论就没了。
+  final List<BiliReply> _justSent = [];
   int? _nextPage;
   bool _loading = false;
   String? _error;
@@ -39,6 +50,12 @@ class _BiliReplySectionState extends State<BiliReplySection> {
     super.dispose();
   }
 
+  /// 父页滚到接近底部时调用。没有下一页、或者已经在加载，就当没这回事。
+  void loadMore() {
+    if (_loading || _nextPage == null) return;
+    unawaited(_load(_nextPage!));
+  }
+
   Future<void> _load(int page) async {
     if (_loading) return;
     setState(() {
@@ -50,8 +67,13 @@ class _BiliReplySectionState extends State<BiliReplySection> {
       if (!mounted) return;
       setState(() {
         if (page == 1) {
+          // 自己刚发的置顶保留：接口返回里已经有了就按 rpid 去重，
+          // 不然会出现两条一模一样的「刚刚」。
           _replies
             ..clear()
+            ..addAll(_justSent.where(
+              (mine) => !result.replies.any((r) => r.rpid == mine.rpid),
+            ))
             ..addAll(result.replies);
         } else {
           _replies.addAll(result.replies);
@@ -78,33 +100,43 @@ class _BiliReplySectionState extends State<BiliReplySection> {
     final text = _input.text.trim();
     if (text.isEmpty) return;
     if (!biliModel.loggedIn) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('需要登录后才能发评论')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('需要登录后才能发评论')));
       return;
     }
     setState(() => _sending = true);
     try {
-      await BiliApi.postReply(widget.bvid, text);
+      final rpid = await BiliApi.postReply(widget.bvid, text);
       if (!mounted) return;
       _input.clear();
-      // 重新拉第一页，让刚发的评论立刻出现
-      setState(() => _replies.clear());
-      await _load(1);
+      // 接口确认成功后就地插一条，不去重拉列表 —— 新评论在热度排序里
+      // 排在很后面，重拉的结果就是「发出去了但看不见」。
+      final session = biliModel.session;
+      if (session != null) {
+        final mine = BiliReply(
+          rpid: rpid ?? 'pending-${DateTime.now().microsecondsSinceEpoch}',
+          user: session.name,
+          message: text,
+          like: 0,
+          timeText: '刚刚',
+          face: session.face,
+        );
+        setState(() {
+          _justSent.insert(0, mine);
+          _replies.insert(0, mine);
+        });
+      }
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('评论发送成功')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('评论发送成功')));
     } on BiliException catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.message)),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('评论发送失败：$e')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('评论发送失败：$e')));
     } finally {
       if (mounted) setState(() => _sending = false);
     }
@@ -122,8 +154,11 @@ class _BiliReplySectionState extends State<BiliReplySection> {
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
             child: Row(
               children: [
-                Icon(Icons.comment_outlined, size: 18,
-                    color: theme.colorScheme.primary),
+                Icon(
+                  Icons.comment_outlined,
+                  size: 18,
+                  color: theme.colorScheme.primary,
+                ),
                 const SizedBox(width: 6),
                 Text('评论', style: theme.textTheme.titleMedium),
                 const SizedBox(width: 6),
@@ -151,9 +186,7 @@ class _BiliReplySectionState extends State<BiliReplySection> {
                     maxLength: 2000,
                     decoration: InputDecoration(
                       isDense: true,
-                      hintText: biliModel.loggedIn
-                          ? '发一条友善的评论…'
-                          : '登录后可发评论',
+                      hintText: biliModel.loggedIn ? '发一条友善的评论…' : '登录后可发评论',
                       border: const OutlineInputBorder(),
                     ),
                   ),
@@ -199,22 +232,27 @@ class _BiliReplySectionState extends State<BiliReplySection> {
               ),
             )
           else
+            // 按 rpid 给 key：往顶部插自己刚发的评论时，后面每一条的位置
+            // 都会往后挪，没有 key 的话它们的「已展开楼中楼」状态会串位。
             ..._replies.map(
-              (r) => _ReplyTile(reply: r, bvid: widget.bvid, onSent: () => _load(1)),
+              (r) => _ReplyTile(key: ValueKey(r.rpid), reply: r, bvid: widget.bvid),
             ),
 
           if (_loading && _replies.isNotEmpty)
             const Padding(
               padding: EdgeInsets.all(16),
-              child: Center(child: CircularProgressIndicator()),
+              child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
             )
-          else if (_nextPage != null)
+          else if (_nextPage == null && _replies.isNotEmpty)
             Padding(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.symmetric(vertical: 16),
               child: Center(
-                child: OutlinedButton(
-                  onPressed: () => _load(_nextPage!),
-                  child: const Text('加载更多'),
+                child: Text(
+                  '没有更多评论了',
+                  style: TextStyle(
+                    color: theme.colorScheme.onSurfaceVariant,
+                    fontSize: 12,
+                  ),
                 ),
               ),
             ),
@@ -274,7 +312,7 @@ class _Avatar extends StatelessWidget {
                   value: progress.expectedTotalBytes == null
                       ? null
                       : progress.cumulativeBytesLoaded /
-                          progress.expectedTotalBytes!,
+                            progress.expectedTotalBytes!,
                 ),
               ),
             );
@@ -286,15 +324,10 @@ class _Avatar extends StatelessWidget {
 }
 
 class _ReplyTile extends StatefulWidget {
-  const _ReplyTile({
-    required this.reply,
-    required this.bvid,
-    required this.onSent,
-  });
+  const _ReplyTile({super.key, required this.reply, required this.bvid});
 
   final BiliReply reply;
   final String bvid;
-  final VoidCallback onSent;
 
   @override
   State<_ReplyTile> createState() => _ReplyTileState();
@@ -308,6 +341,74 @@ class _ReplyTileState extends State<_ReplyTile> {
   int _subPage = 1;
   bool _subHasMore = true;
 
+  /// 这一楼里自己刚发的回复。楼中楼接口按时间正序、只给前几条，
+  /// 自己刚发的那条不在里面，所以本地留着并在合并时补回去。
+  final List<BiliReply> _myReplies = [];
+
+  /// 楼中楼的输入框：点「回复」才展开，避免整页铺满输入框
+  final _replyInput = TextEditingController();
+  bool _replying = false;
+  bool _sendingReply = false;
+
+  @override
+  void dispose() {
+    _replyInput.dispose();
+    super.dispose();
+  }
+
+  /// 回复这一条。走的是同一个发评论接口，只是多带一个 root/parent 指向本楼。
+  Future<void> _sendReply() async {
+    final text = _replyInput.text.trim();
+    if (text.isEmpty) return;
+    if (!biliModel.loggedIn) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('需要登录后才能回复')));
+      return;
+    }
+    setState(() => _sendingReply = true);
+    try {
+      final rpid = await BiliApi.postReply(
+        widget.bvid,
+        text,
+        parentRpid: widget.reply.rpid,
+      );
+      if (!mounted) return;
+      _replyInput.clear();
+      // 同主评论：楼中楼接口也只给前几条，重拉看不到自己刚发的，
+      // 所以展开楼中楼并就地补一条。
+      final session = biliModel.session;
+      setState(() {
+        _replying = false;
+        _expanded = true;
+        if (session != null) {
+          final mine = BiliReply(
+            rpid: rpid ?? 'pending-${DateTime.now().microsecondsSinceEpoch}',
+            user: session.name,
+            message: text,
+            like: 0,
+            timeText: '刚刚',
+            face: session.face,
+          );
+          _myReplies.add(mine);
+          _allSubs = [...(_allSubs ?? widget.reply.replies), mine];
+        }
+      });
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('回复已发送')));
+    } on BiliException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('回复发送失败：$e')));
+    } finally {
+      if (mounted) setState(() => _sendingReply = false);
+    }
+  }
+
   Future<void> _toggleExpand() async {
     if (_expanded) {
       setState(() => _expanded = false);
@@ -315,7 +416,8 @@ class _ReplyTileState extends State<_ReplyTile> {
     }
     setState(() => _expanded = true);
     // 前 3 条主接口已经带了，只有回复数更多时才需要补拉
-    if (widget.reply.rcount <= widget.reply.replies.length || _allSubs != null) {
+    if (widget.reply.rcount <= widget.reply.replies.length ||
+        _allSubs != null) {
       return;
     }
     await _loadSubs(1, append: false);
@@ -349,6 +451,11 @@ class _ReplyTileState extends State<_ReplyTile> {
         for (final s in items) {
           merged[s.rpid] = s;
         }
+        // 自己刚发的那些接口不会返回（它们排在最后、还没进这一页），
+        // 合并时补回去，不然一刷新就消失。
+        for (final mine in _myReplies) {
+          merged.putIfAbsent(mine.rpid, () => mine);
+        }
         _allSubs = merged.values.toList();
         _subPage = page;
         _subHasMore = items.length >= 10;
@@ -359,7 +466,9 @@ class _ReplyTileState extends State<_ReplyTile> {
       setState(() {
         _subError = '回复加载失败：$e';
         _loadingSubs = false;
-        if (!append) _allSubs = List.of(widget.reply.replies);
+        if (!append) {
+          _allSubs = [...widget.reply.replies, ..._myReplies];
+        }
       });
     }
   }
@@ -401,12 +510,20 @@ class _ReplyTileState extends State<_ReplyTile> {
                   ],
                 ),
                 const SizedBox(height: 4),
-                Text(reply.message, style: theme.textTheme.bodyMedium),
+                // 长按 / 右键可复制：评论区里经常要引用别人的话
+                CopyableText(
+                  reply.message,
+                  label: '评论',
+                  style: theme.textTheme.bodyMedium,
+                ),
                 const SizedBox(height: 4),
                 Row(
                   children: [
-                    Icon(Icons.thumb_up_outlined,
-                        size: 14, color: theme.colorScheme.onSurfaceVariant),
+                    Icon(
+                      Icons.thumb_up_outlined,
+                      size: 14,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
                     const SizedBox(width: 4),
                     Text(
                       '${reply.like}',
@@ -414,8 +531,71 @@ class _ReplyTileState extends State<_ReplyTile> {
                         color: theme.colorScheme.onSurfaceVariant,
                       ),
                     ),
+                    const SizedBox(width: 18),
+                    // 回复入口：展开一个只针对本楼的小输入框
+                    InkWell(
+                      onTap: () => setState(() => _replying = !_replying),
+                      borderRadius: BorderRadius.circular(4),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.reply,
+                              size: 14,
+                              color: theme.colorScheme.primary,
+                            ),
+                            const SizedBox(width: 3),
+                            Text(
+                              _replying ? '取消回复' : '回复',
+                              style: TextStyle(
+                                color: theme.colorScheme.primary,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ],
                 ),
+                if (_replying) ...[
+                  const SizedBox(height: 6),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _replyInput,
+                          maxLines: 3,
+                          minLines: 1,
+                          maxLength: 1000,
+                          autofocus: true,
+                          decoration: InputDecoration(
+                            isDense: true,
+                            hintText: '回复 @${reply.user}',
+                            counterText: '',
+                            border: const OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        onPressed: _sendingReply ? null : _sendReply,
+                        child: _sendingReply
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Text('发送'),
+                      ),
+                    ],
+                  ),
+                ],
                 // 楼中楼：只在有回复时才显示展开入口
                 if (reply.rcount > 0 || subs.isNotEmpty) ...[
                   const SizedBox(height: 2),
@@ -428,17 +608,13 @@ class _ReplyTileState extends State<_ReplyTile> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(
-                            _expanded
-                                ? Icons.expand_less
-                                : Icons.expand_more,
+                            _expanded ? Icons.expand_less : Icons.expand_more,
                             size: 15,
                             color: theme.colorScheme.primary,
                           ),
                           const SizedBox(width: 2),
                           Text(
-                            _expanded
-                                ? '收起回复'
-                                : '展开 ${reply.rcount} 条回复',
+                            _expanded ? '收起回复' : '展开 ${reply.rcount} 条回复',
                             style: TextStyle(
                               color: theme.colorScheme.primary,
                               fontSize: 12,
@@ -456,7 +632,9 @@ class _ReplyTileState extends State<_ReplyTile> {
                       child: Text(
                         _subError!,
                         style: TextStyle(
-                            color: theme.colorScheme.error, fontSize: 12),
+                          color: theme.colorScheme.error,
+                          fontSize: 12,
+                        ),
                       ),
                     ),
                   for (final sub in subs) _SubReply(sub: sub),
@@ -512,7 +690,11 @@ class _SubReply extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 2),
-                Text(sub.message, style: theme.textTheme.bodySmall),
+                CopyableText(
+                  sub.message,
+                  label: '回复',
+                  style: theme.textTheme.bodySmall,
+                ),
               ],
             ),
           ),

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:podenco_music/bili_api.dart';
@@ -52,5 +53,36 @@ void main() {
         ),
       ),
     );
+  });
+
+  test('Windows 也算支持：runner 里嵌了 WebView2', () {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    expect(BiliWebLogin.isSupported, isTrue);
+  });
+
+  test('登录时把应用统一使用的 UA 一并送过去', () async {
+    String? sent;
+    await mock((call) async {
+      final args = call.arguments as Map;
+      sent = args['ua'] as String?;
+      return null;
+    });
+
+    await BiliWebLogin.open();
+
+    // 原生侧不能自己另写一份 UA：登录页和之后的接口请求必须是同一个手印
+    expect(sent, BiliApi.userAgent);
+    expect(sent, contains('Chrome'));
+  });
+
+  test('Linux 不支持：没有内嵌浏览器，继续扫码', () {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    expect(BiliWebLogin.isSupported, isFalse);
+    // 不支持时连通道都不碰，直接当"用户放弃"
+    expect(BiliWebLogin.open(), completion(isNull));
   });
 }

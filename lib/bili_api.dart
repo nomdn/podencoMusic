@@ -72,7 +72,10 @@ typedef BiliVideoStream = ({
 });
 
 class BiliApi {
-  static const _ua =
+  /// 所有请求共用的 UA。应用内网页登录的窗口也要用这一串 —— 登录时留下的
+  /// 设备手印和之后请求的手印必须是同一个，风控认这个。所以它是公开的，
+  /// 由 Dart 传给原生，不各写一份。
+  static const userAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
@@ -150,7 +153,7 @@ class BiliApi {
   }
 
   static Map<String, String> _headers({String? referer}) => {
-    'User-Agent': _ua,
+    'User-Agent': userAgent,
     'Referer': referer ?? '$_homeReal/',
     'Origin': _homeReal,
     'Accept': 'application/json, text/plain, */*',
@@ -419,7 +422,7 @@ class BiliApi {
       final res = await _client
           .get(
             Uri.parse(_home),
-            headers: {'User-Agent': _ua, 'Accept': 'text/html'},
+            headers: {'User-Agent': userAgent, 'Accept': 'text/html'},
           )
           .timeout(_timeout);
       final jar = _parseSetCookie(res.headers['set-cookie']);
@@ -1120,7 +1123,7 @@ class BiliApi {
   ///
   /// Media Foundation / ExoPlayer 默认都不会带 Referer，所以要显式传。
   static Map<String, String> streamHeaders(String bvid) => {
-    'User-Agent': _ua,
+    'User-Agent': userAgent,
     'Referer': '$_homeReal/video/$bvid/',
   };
 
@@ -1612,7 +1615,15 @@ class BiliApi {
   }
 
   /// 发一条评论（type=1 视频，root 楼层）。需要登录 + csrf（bili_jct）。
-  static Future<void> postReply(String bvid, String message, {String? parentRpid}) async {
+  /// 返回新评论的 rpid；B站没给（极少见）时返回 null。
+  ///
+  /// 拿到 rpid 才能把刚发的那条立刻显示在自己眼前 —— 评论列表第一页按热度
+  /// 排，新评论一定排在末尾，重新拉一次列表反而会「发完就消失」。
+  static Future<String?> postReply(
+    String bvid,
+    String message, {
+    String? parentRpid,
+  }) async {
     final session = biliModel.session;
     if (session == null) throw const BiliException('需要登录后才能发评论');
     // 直连时 csrf 在本地 cookie 里；走反代时本地是空的，问服务端要
@@ -1647,6 +1658,13 @@ class BiliApi {
       final code = data is Map ? data['code'] : null;
       throw BiliException('评论发送失败（$code）：${data is Map ? data['message'] : ''}');
     }
+    // rpid_str 是字符串形式，避免超过 2^53 时被 JSON 数字吃掉精度
+    final payload = data['data'];
+    if (payload is Map) {
+      final rpid = payload['rpid_str'] ?? payload['rpid'];
+      if (rpid != null) return rpid.toString();
+    }
+    return null;
   }
 
   /// 发一条弹幕。需要登录 + csrf。mode=1 滚动，color 默认白色。

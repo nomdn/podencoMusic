@@ -7,6 +7,7 @@ import '../models.dart';
 import '../player_model.dart';
 import '../siren_api.dart';
 import '../widgets/add_to_playlist_sheet.dart';
+import '../widgets/copyable_text.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/download_button.dart';
 import '../widgets/error_view.dart';
@@ -40,8 +41,9 @@ class _AlbumPageState extends State<AlbumPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(
+        title: CopyableText(
           widget.album.name,
+          label: '专辑名',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
@@ -57,10 +59,7 @@ class _AlbumPageState extends State<AlbumPage> {
             return const Center(child: CircularProgressIndicator());
           }
           if (snapshot.hasError) {
-            return ErrorView(
-              message: '${snapshot.error}',
-              onRetry: _reload,
-            );
+            return ErrorView(message: '${snapshot.error}', onRetry: _reload);
           }
           return _AlbumBody(detail: snapshot.data!);
         },
@@ -97,10 +96,7 @@ class _AlbumBody extends StatelessWidget {
                 width: 28,
                 child: Center(
                   child: isCurrent
-                      ? Icon(
-                          playing ? Icons.volume_up : Icons.pause,
-                          size: 20,
-                        )
+                      ? Icon(playing ? Icons.volume_up : Icons.pause, size: 20)
                       : Text(
                           '$index',
                           style: Theme.of(context).textTheme.bodyMedium,
@@ -134,11 +130,9 @@ class _AlbumBody extends StatelessWidget {
                 ],
               ),
               // 点哪首就从哪首开始，后面的歌自动进队列
-              onTap: () => playerModel.playQueue(
-                detail.songs,
-                start: index - 1,
-              ),
-              onLongPress: () => showAddToPlaylistSheet(context, [track]),
+              onTap: () =>
+                  playerModel.playQueue(detail.songs, start: index - 1),
+              onLongPress: () => showTrackActions(context, track),
             );
           },
         );
@@ -160,9 +154,7 @@ class _Header extends StatelessWidget {
 
     final messenger = ScaffoldMessenger.of(context);
     if (result.blocked) {
-      messenger.showSnackBar(
-        SnackBar(content: Text(result.blockedReason!)),
-      );
+      messenger.showSnackBar(SnackBar(content: Text(result.blockedReason!)));
       return;
     }
     if (result.added == 0) {
@@ -213,16 +205,18 @@ class _Header extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
+                    CopyableText(
                       detail.name,
+                      label: '专辑名',
                       style: theme.textTheme.titleLarge,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
                     const SizedBox(height: 6),
                     if (artistes.isNotEmpty)
-                      Text(
+                      CopyableText(
                         artistes,
+                        label: '艺人',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: theme.colorScheme.onSurfaceVariant,
                         ),
@@ -254,7 +248,8 @@ class _Header extends StatelessWidget {
                         // Web 端没有文件下载能力，按钮整体隐藏
                         if (!kIsWeb)
                           OutlinedButton.icon(
-                            onPressed: () => _downloadAll(context, detail.songs),
+                            onPressed: () =>
+                                _downloadAll(context, detail.songs),
                             icon: const Icon(Icons.download),
                             label: const Text('归档全部'),
                           ),
@@ -267,8 +262,9 @@ class _Header extends StatelessWidget {
           ),
           if (detail.intro.isNotEmpty) ...[
             const SizedBox(height: 16),
-            Text(
+            CopyableText(
               detail.intro,
+              label: '专辑介绍',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
                 height: 1.6,

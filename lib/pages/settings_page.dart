@@ -539,17 +539,22 @@ class _SettingsPageState extends State<SettingsPage> {
                             child: const Text('退出登录'),
                           ),
                   ),
-                  const Divider(height: 1),
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: const Icon(Icons.cloud_outlined),
-                    title: const Text('接口反代'),
-                    subtitle: Text(_proxySummary()),
-                    trailing: TextButton(
-                      onPressed: () => _editProxy(context),
-                      child: Text(biliModel.proxy.isEmpty ? '配置' : '修改'),
+                  // 接口反代只有 Web 用得上：浏览器发不出 Cookie 头，也跨不过
+                  // Origin 校验，只能靠服务端代发。原生端直连就行，留个配不上的
+                  // 开关只会让人以为哪里出了问题。
+                  if (kIsWeb) ...[
+                    const Divider(height: 1),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.cloud_outlined),
+                      title: const Text('接口反代'),
+                      subtitle: Text(_proxySummary()),
+                      trailing: TextButton(
+                        onPressed: () => _editProxy(context),
+                        child: Text(biliModel.proxy.isEmpty ? '配置' : '修改'),
+                      ),
                     ),
-                  ),
+                  ],
                 ],
               );
             },

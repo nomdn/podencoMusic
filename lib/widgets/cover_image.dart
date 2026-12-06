@@ -50,7 +50,24 @@ class CoverImage extends StatelessWidget {
         }
         final provider = snapshot.data;
         if (provider == null) return _placeholder(scheme);
-        return Image(image: provider, fit: fit);
+        // 按实际显示尺寸解码。塞壬的封面原图常在 1000px 以上，网格里
+        // 缩略图只有 170px 宽 —— 全尺寸解码意味着每张图占几 MB 纹理，
+        // 翻几页就能把 image cache（默认 100MB）和显存一起吃满。桌面端
+        // 又是 ANGLE + D3D11，纹理压力一大就容易触发设备丢失。
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            int? cacheWidth;
+            final width = constraints.maxWidth;
+            if (width.isFinite && width > 0) {
+              final ratio = MediaQuery.devicePixelRatioOf(context);
+              cacheWidth = (width * ratio).round();
+            }
+            final decoded = cacheWidth == null
+                ? provider
+                : ResizeImage.resizeIfNeeded(cacheWidth, null, provider);
+            return Image(image: decoded, fit: fit);
+          },
+        );
       },
     );
   }

@@ -39,17 +39,28 @@ class BiliLoginActivity : Activity() {
     companion object {
         const val EXTRA_COOKIE = "cookie"
 
-        /** 官方登录页。带移动端 UA 时它会落到手机号 / 短信登录那一版。 */
+        /**
+         * 应用统一使用的 UA，由 Dart 侧随调用传进来。
+         *
+         * 登录窗口必须和之后应用自己发请求用同一个 UA：登录时留下的设备手印
+         * 和请求时的手印对不上，是最容易被风控盯上的特征。
+         */
+        const val EXTRA_USER_AGENT = "userAgent"
+
+        /** 官方登录页。 */
         private const val LOGIN_URL = "https://passport.bilibili.com/login"
 
         /** 登录页整个加载失败时的退路：从首页的登录入口进。 */
-        private const val HOME_URL = "https://m.bilibili.com/"
+        private const val HOME_URL = "https://www.bilibili.com/"
 
         private const val POLL_MS = 700L
     }
 
     private lateinit var webView: WebView
     private val handler = Handler(Looper.getMainLooper())
+
+    /** Dart 传过来的 UA；拿不到就沿系统 WebView 的默认值。 */
+    private var userAgent: String? = null
 
     /** 已经交回结果或已取消，后续的回调一律忽略。 */
     private var finished = false
@@ -72,6 +83,8 @@ class BiliLoginActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        userAgent = intent.getStringExtra(EXTRA_USER_AGENT)
+
         CookieManager.getInstance().setAcceptCookie(true)
         webView = newWebView()
         // 登录过程会经过 passport.bilibili.com 之类的独立域，第三方 cookie 必须放行
@@ -90,6 +103,18 @@ class BiliLoginActivity : Activity() {
             databaseEnabled = true
             loadsImagesAutomatically = true
             cacheMode = WebSettings.LOAD_DEFAULT
+
+            // 用应用的桌面 UA，不跟着系统 WebView 报移动 UA。代价是 B站会渲染
+            // 桌面版布局（一千多像素宽），所以下面三个开关必须一起开：让整页
+            // 缩放到屏幕宽度，否则手机上只能看到左上角一块。
+            userAgent?.takeIf { it.isNotBlank() }?.let { applied ->
+                userAgentString = applied
+            }
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            setSupportZoom(true)
+            builtInZoomControls = true
+            displayZoomControls = false
         }
         view.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(

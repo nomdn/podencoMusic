@@ -111,7 +111,11 @@ class MainActivity : AudioServiceActivity() {
                         }
                         pendingBiliLogin = result
                         startActivityForResult(
-                            Intent(this, BiliLoginActivity::class.java),
+                            Intent(this, BiliLoginActivity::class.java)
+                                .putExtra(
+                                    BiliLoginActivity.EXTRA_USER_AGENT,
+                                    call.argument<String>("ua"),
+                                ),
                             REQUEST_BILI_LOGIN,
                         )
                     }

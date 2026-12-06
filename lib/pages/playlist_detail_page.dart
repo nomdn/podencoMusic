@@ -6,6 +6,7 @@ import '../library.dart';
 import '../models.dart';
 import '../player_model.dart';
 import '../playlist_model.dart';
+import '../widgets/copyable_text.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/playlist_cover.dart';
 import '../widgets/playlist_cover_sheet.dart';
@@ -229,6 +230,7 @@ class _TrackRow extends StatelessWidget {
     final playing = isCurrent && playerModel.playing;
 
     return ListTile(
+      onLongPress: () => showTrackActions(context, track),
       selected: isCurrent,
       leading: SizedBox(
         width: 28,

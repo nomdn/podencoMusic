@@ -11,6 +11,7 @@ import '../video/video_playback.dart';
 import '../widgets/bili_danmaku_overlay.dart';
 import '../widgets/bili_reply_section.dart';
 import '../widgets/bili_video_download_button.dart';
+import '../widgets/copyable_text.dart';
 import '../widgets/cover_image.dart';
 
 /// 临时诊断日志：只在 debug 下、且只在关键调用点输出。
@@ -62,6 +63,11 @@ class BiliVideoPage extends StatefulWidget {
 
 class _BiliVideoPageState extends State<BiliVideoPage> {
   final VideoPlayback _playback = createVideoPlayback();
+
+  /// 用来驱动评论区的自动翻页。评论区自己不是滚动源，收不到滚动通知，
+  /// 只能由这一页把「快到底了」递进去。
+  final GlobalKey<BiliReplySectionState> _replyKey =
+      GlobalKey<BiliReplySectionState>();
 
   bool _loading = true;
   String? _error;
@@ -158,7 +164,8 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
     if (kIsWeb && !BiliApi.proxyEnabled) {
       setState(() {
         _loading = false;
-        _error = '网页端观看影像须经「接口反代」中转：'
+        _error =
+            '网页端观看影像须经「接口反代」中转：'
             '浏览器无法修改 Referer，影像 CDN 将直接拒绝请求。';
       });
       return;
@@ -194,17 +201,19 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
           resumeAt == null && (widget.initialPosition != null || widget.loop);
 
       try {
-        await _playback.open(VideoSource(
-          url: url,
-          audioUrl: stream.audioUrl,
-          // 这两个头是硬性要求：没有 Referer，B站视频 CDN 直接 403。
-          // 原生端由 libmpv 带上（http-header-fields）；Web 端设不了，
-          // 但地址已经被远端反代包装过，传进来不影响。
-          headers: BiliApi.streamHeaders(widget.bvid),
-          startAt: start,
-          loop: widget.loop,
-          volume: playerModel.volume,
-        ));
+        await _playback.open(
+          VideoSource(
+            url: url,
+            audioUrl: stream.audioUrl,
+            // 这两个头是硬性要求：没有 Referer，B站视频 CDN 直接 403。
+            // 原生端由 libmpv 带上（http-header-fields）；Web 端设不了，
+            // 但地址已经被远端反代包装过，传进来不影响。
+            headers: BiliApi.streamHeaders(widget.bvid),
+            startAt: start,
+            loop: widget.loop,
+            volume: playerModel.volume,
+          ),
+        );
       } on VideoPlaybackException catch (e) {
         // DASH 起不来就**必须**退回合并流重来一次：DASH 的画面流里没有
         // 声音，硬撑下去就是整个视频静音。
@@ -221,8 +230,10 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
       if (needsGesture) {
         setState(() => _needsTap = true);
       } else {
-        _probe('起播：dash=${stream.audioUrl != null} '
-            'start=${start?.inMilliseconds}ms loop=${widget.loop}');
+        _probe(
+          '起播：dash=${stream.audioUrl != null} '
+          'start=${start?.inMilliseconds}ms loop=${widget.loop}',
+        );
         await _playback.play();
         if (!mounted) return;
       }
@@ -255,8 +266,9 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
       appBar: AppBar(
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
-        title: Text(
+        title: CopyableText(
           widget.title,
+          label: '标题',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontSize: 15),
@@ -290,7 +302,7 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
                       i < _qualityDesc.length
                           ? _qualityDesc[i]
                           : BiliApi.qualityLabels[_qualities[i]] ??
-                              '${_qualities[i]}',
+                                '${_qualities[i]}',
                     ),
                   ),
               const PopupMenuDivider(),
@@ -302,8 +314,8 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
                   !BiliApi.hasSession
                       ? '未登录上限 720P · 登录后可到 1080P'
                       : (_playback.hasAudioTrack
-                          ? 'DASH 音视频分流已启用'
-                          : '该视频只提供合并流（MP4）'),
+                            ? 'DASH 音视频分流已启用'
+                            : '该视频只提供合并流（MP4）'),
                   style: const TextStyle(fontSize: 11),
                 ),
               ),
@@ -387,70 +399,81 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
 
   /// 视频区不拉伸：按原比例显示并限制最大高度 620，宽屏下不铺满。
   Widget _videoView(VideoSnapshot snapshot) {
-    return SingleChildScrollView(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 620),
-            child: AspectRatio(
-              aspectRatio: _videoRatio(snapshot),
-              child: Stack(
-                alignment: Alignment.center,
-                fit: StackFit.expand,
-                children: [
-                  // 画面。原生端是 media_kit 的 Video（自己会 contain），
-                  // Web 端是 VideoPlayer + 藏在角落的音轨标签。
-                  _playback.buildSurface(),
-                  // 弹幕层盖在画面上，指针透传给播放器
-                  BiliDanmakuOverlay(
-                    clock: _playback.state,
-                    bvid: widget.bvid,
-                    enabled: _danmakuOn,
-                  ),
-                  // 钩子入口的「点击开播」遮罩：这一下点击同时也是浏览器
-                  // 认可的用户手势，之后 play() 才不会被拒。
-                  if (_needsTap)
-                    Positioned.fill(
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: _startPlayback,
-                        child: const ColoredBox(
-                          color: Color(0x99000000),
-                          child: Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.play_circle_filled,
-                                  size: 64,
-                                  color: Colors.white,
-                                ),
-                                SizedBox(height: 8),
-                                Text(
-                                  '点击开始播放',
-                                  style: TextStyle(color: Colors.white70),
-                                ),
-                              ],
+    return NotificationListener<ScrollNotification>(
+      // 离底 700px 就开始要下一页，等滚到底时新评论已经贴好了 ——
+      // 用户看不到「加载更多」这个动作。重复请求由评论区自己按 _loading
+      // 和 _nextPage 挡住。
+      onNotification: (notification) {
+        if (notification.metrics.extentAfter < 700) {
+          _replyKey.currentState?.loadMore();
+        }
+        return false;
+      },
+      child: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 620),
+              child: AspectRatio(
+                aspectRatio: _videoRatio(snapshot),
+                child: Stack(
+                  alignment: Alignment.center,
+                  fit: StackFit.expand,
+                  children: [
+                    // 画面。原生端是 media_kit 的 Video（自己会 contain），
+                    // Web 端是 VideoPlayer + 藏在角落的音轨标签。
+                    _playback.buildSurface(),
+                    // 弹幕层盖在画面上，指针透传给播放器
+                    BiliDanmakuOverlay(
+                      clock: _playback.state,
+                      bvid: widget.bvid,
+                      enabled: _danmakuOn,
+                    ),
+                    // 钩子入口的「点击开播」遮罩：这一下点击同时也是浏览器
+                    // 认可的用户手势，之后 play() 才不会被拒。
+                    if (_needsTap)
+                      Positioned.fill(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: _startPlayback,
+                          child: const ColoredBox(
+                            color: Color(0x99000000),
+                            child: Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.play_circle_filled,
+                                    size: 64,
+                                    color: Colors.white,
+                                  ),
+                                  SizedBox(height: 8),
+                                  Text(
+                                    '点击开始播放',
+                                    style: TextStyle(color: Colors.white70),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
-          _Controls(playback: _playback),
-          _DanmakuSendBar(clock: _playback.state, bvid: widget.bvid),
-          BiliVideoDownloadButton(
-            bvid: widget.bvid,
-            title: widget.title,
-            author: '',
-          ),
-          const Divider(height: 1),
-          BiliReplySection(bvid: widget.bvid),
-        ],
+            _Controls(playback: _playback),
+            _DanmakuSendBar(clock: _playback.state, bvid: widget.bvid),
+            BiliVideoDownloadButton(
+              bvid: widget.bvid,
+              title: widget.title,
+              author: '',
+            ),
+            const Divider(height: 1),
+            BiliReplySection(key: _replyKey, bvid: widget.bvid),
+          ],
+        ),
       ),
     );
   }
@@ -521,13 +544,15 @@ class _ControlsState extends State<_Controls> {
                   max: max,
                   activeColor: Colors.white,
                   inactiveColor: Colors.white24,
-                  onChanged:
-                      maxMs > 0 ? (v) => setState(() => _dragMs = v) : null,
+                  onChanged: maxMs > 0
+                      ? (v) => setState(() => _dragMs = v)
+                      : null,
                   onChangeEnd: maxMs > 0
                       ? (v) {
                           unawaited(
-                            widget.playback
-                                .seek(Duration(milliseconds: v.round())),
+                            widget.playback.seek(
+                              Duration(milliseconds: v.round()),
+                            ),
                           );
                           setState(() => _dragMs = null);
                         }
@@ -549,8 +574,7 @@ class _ControlsState extends State<_Controls> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Icon(Icons.speed,
-                          size: 18, color: Colors.white70),
+                      const Icon(Icons.speed, size: 18, color: Colors.white70),
                       const SizedBox(width: 3),
                       Text(
                         '${value.speed}x',
@@ -630,9 +654,8 @@ class _DanmakuSendBarState extends State<_DanmakuSendBar> {
       );
     } else {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error)),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(error)));
     }
   }
 
@@ -643,7 +666,11 @@ class _DanmakuSendBarState extends State<_DanmakuSendBar> {
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
       child: Row(
         children: [
-          const Icon(Icons.chat_bubble_outline, color: Colors.white54, size: 18),
+          const Icon(
+            Icons.chat_bubble_outline,
+            color: Colors.white54,
+            size: 18,
+          ),
           const SizedBox(width: 8),
           Expanded(
             child: TextField(

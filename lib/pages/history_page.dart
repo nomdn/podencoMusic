@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../history_model.dart';
 import '../library.dart';
 import '../player_model.dart';
-import '../widgets/add_to_playlist_sheet.dart';
+import '../widgets/copyable_text.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/mini_player.dart';
 
@@ -104,7 +104,7 @@ class _HistoryPageState extends State<HistoryPage> {
                   overflow: TextOverflow.ellipsis,
                 ),
                 onTap: () => playerModel.playQueue(tracks, start: index),
-                onLongPress: () => showAddToPlaylistSheet(context, [track]),
+                onLongPress: () => showTrackActions(context, track),
               );
             },
           );

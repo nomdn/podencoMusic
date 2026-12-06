@@ -100,8 +100,13 @@ class BiliModel extends ChangeNotifier {
 
     // 存档里是 null 才用默认值 —— 空串表示用户主动关掉了反代（走直连），
     // 那种意愿必须尊重，不能下次启动又把默认地址塞回来。
+    //
+    // 反代只服务 Web：浏览器既发不出 Cookie 头，也不许跨域带 Origin 打
+    // api.bilibili.com。桌面和移动端直连更快也更简单，设置项已经不再显示，
+    // 所以这里的存档值一律不采纳 —— 否则老用户会卡在「开关没了、请求却还在
+    // 绕反代」这种关不掉的状态里。存档本身留着不删。
     final savedProxy = prefs.getString(_proxyKey);
-    _proxy = savedProxy ?? (kIsWeb ? webDefaultProxy : '');
+    _proxy = kIsWeb ? (savedProxy ?? webDefaultProxy) : '';
 
     // 先把本地登录态读出来：下面恢复反代时要用它把凭证补回服务端
     final raw = prefs.getString(_sessionKey);

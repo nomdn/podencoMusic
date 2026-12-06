@@ -8,6 +8,7 @@ import '../library.dart';
 import '../models.dart';
 import '../player_model.dart';
 import '../widgets/add_to_playlist_sheet.dart';
+import '../widgets/copyable_text.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/download_button.dart';
 import '../widgets/favorite_button.dart';
@@ -48,8 +49,10 @@ class PlayerPage extends StatelessWidget {
 
         return Scaffold(
           appBar: AppBar(
-            title: Text(
+            // 这里显示的是专辑名（或 UP 主名），长按 / 右键可复制
+            title: CopyableText(
               _titleOf(track),
+              label: '标题',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
@@ -120,9 +123,7 @@ class PlayerPage extends StatelessWidget {
                       dimension: cover,
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(8),
-                        child: CoverImage(
-                          url: library.coverOfTrack(track),
-                        ),
+                        child: CoverImage(url: library.coverOfTrack(track)),
                       ),
                     ),
                     const SizedBox(height: 20),
@@ -194,21 +195,32 @@ class _TrackInfo extends StatelessWidget {
 
     return Column(
       children: [
-        Text(
+        CopyableText(
           track.name,
+          label: '歌名',
           textAlign: TextAlign.center,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: theme.textTheme.titleLarge,
         ),
         const SizedBox(height: 6),
-        Text(
-          track.artists.isEmpty ? '未知艺人' : track.artists.join(' / '),
-          textAlign: TextAlign.center,
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
+        if (track.artists.isEmpty)
+          Text(
+            '未知艺人',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          )
+        else
+          CopyableText(
+            track.artists.join(' / '),
+            label: '艺人',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
           ),
-        ),
         if (error != null) ...[
           const SizedBox(height: 10),
           Text(
@@ -314,9 +326,7 @@ class _ProgressBarState extends State<_ProgressBar> {
         Slider(
           value: value,
           max: max,
-          onChanged: total > 0
-              ? (v) => setState(() => _dragValue = v)
-              : null,
+          onChanged: total > 0 ? (v) => setState(() => _dragValue = v) : null,
           onChangeEnd: (v) {
             playerModel.seek(Duration(milliseconds: v.round()));
             setState(() => _dragValue = null);
@@ -328,7 +338,10 @@ class _ProgressBarState extends State<_ProgressBar> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(_format(current), style: theme.textTheme.bodySmall),
-              Text(_format(playerModel.duration), style: theme.textTheme.bodySmall),
+              Text(
+                _format(playerModel.duration),
+                style: theme.textTheme.bodySmall,
+              ),
             ],
           ),
         ),

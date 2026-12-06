@@ -12,6 +12,7 @@ import '../models.dart';
 import '../player_model.dart';
 import '../siren_api.dart';
 import '../widgets/add_to_playlist_sheet.dart';
+import '../widgets/copyable_text.dart';
 import '../widgets/bili_video_tile.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/download_button.dart';
@@ -779,7 +780,7 @@ class _Results extends StatelessWidget {
                 ),
               ],
             ),
-            onLongPress: () => showAddToPlaylistSheet(context, [track]),
+            onLongPress: () => showTrackActions(context, track),
           );
         },
       ),

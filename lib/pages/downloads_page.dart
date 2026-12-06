@@ -5,6 +5,7 @@ import '../downloader.dart';
 import '../library.dart';
 import '../models.dart';
 import '../web_download.dart';
+import '../widgets/copyable_text.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/mini_player.dart';
 
@@ -256,6 +257,7 @@ class _PendingRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListTile(
+      onLongPress: () => showTrackActions(context, track),
       leading: _Thumb(track: track),
       title: Text(
         track.name,
@@ -288,6 +290,7 @@ class _FailedRow extends StatelessWidget {
     final error = downloader.stateOf(track.cid).error ?? '下载失败';
 
     return ListTile(
+      onLongPress: () => showTrackActions(context, track),
       leading: _Thumb(track: track),
       title: Text(
         track.name,
@@ -320,6 +323,7 @@ class _DoneRow extends StatelessWidget {
     final path = downloader.stateOf(track.cid).path ?? '';
 
     return ListTile(
+      onLongPress: () => showTrackActions(context, track),
       leading: _Thumb(track: track),
       title: Text(
         track.name,
