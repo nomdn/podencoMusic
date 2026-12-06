@@ -2,6 +2,18 @@
 cmake_minimum_required(VERSION 3.13)
 project(runner LANGUAGES CXX)
 
+# flutter_lame 把 LAME 源码整包一起带进来，它自己的
+# src/lame/CMakeLists.txt 第一行还是 cmake_minimum_required(VERSION 3.x) 以前的写法。
+# CMake 4.0 起不再兼容 <3.5 的工程，直接报
+# "Compatibility with CMake < 3.5 has been removed"，CI runner 上的 CMake 已是 4.x，
+# linux 与 windows 两个构建都因此失败（android / web 不走 CMake 桌面链路，没受影响）。
+#
+# 这个变量让 4.x 把老工程按 3.5 处理，是 CMake 官方给的上车开关；
+# 对 3.x 的 CMake 只是一个没人读的普通变量，本地构建行为不变。
+# 备选是 fork 插件改它的 CMakeLists（升级插件就丢）或把 CI 的 CMake 降级（脆弱），
+# 都不如这一行。插件哪天自己修好了，这行可以删。
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+
 # The name of the executable created for the application. Change this to change
 # the on-disk name of your application.
 set(BINARY_NAME "podenco_music")
