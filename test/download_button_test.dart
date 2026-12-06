@@ -35,7 +35,7 @@ void main() {
 
     expect(find.text('下载格式'), findsOneWidget, reason: '长按没有弹出格式选择');
     // 三个选项都在
-    expect(find.text('遵循源文件'), findsOneWidget);
+    expect(find.text('保持原格式'), findsOneWidget);
     expect(find.text('MP3'), findsWidgets);
     expect(find.text('WAV'), findsWidgets);
   });

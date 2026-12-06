@@ -9,7 +9,7 @@ void main() {
       expect(DownloadFormat.wav.extension, '.wav');
     });
 
-    test('未知 id 回落成遵循源文件', () {
+    test('未知 id 回落成保持原格式', () {
       expect(DownloadFormat.fromId(null), DownloadFormat.source);
       expect(DownloadFormat.fromId('flac'), DownloadFormat.source);
       expect(DownloadFormat.fromId('mp3'), DownloadFormat.mp3);
