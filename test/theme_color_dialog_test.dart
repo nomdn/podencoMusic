@@ -67,14 +67,17 @@ void main() {
     expect(result(), isNull);
   });
 
-  testWidgets('点预设色直接选中，确定后返回预设值', (tester) async {
+  testWidgets('点预设色，输入框跟着回填，确定后返回预设值', (tester) async {
     final result = await openDialog(tester);
 
     await tester.tap(find.byKey(const ValueKey('theme-seed-indigo')));
     await tester.pump();
+
+    final field = tester.widget<TextField>(find.byType(TextField));
+    expect(field.controller?.text, '40598C');
+
     await tester.tap(find.text('确定'));
     await tester.pumpAndSettle();
-
     expect(result(), const Color(0xFF40598C));
   });
 
