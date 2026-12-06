@@ -129,6 +129,9 @@ class Downloader extends ChangeNotifier {
 
   /// 启动时把已有的下载记录恢复出来。
   /// Android 查 MediaStore，桌面直接扫目录 —— 都不需要请求网络。
+  /// 转码时落下的中间产物，形如「歌名.mp3.conv.mp3」。
+  static final RegExp _convArtifact = RegExp(r'\.conv\.[a-z0-9]+$');
+
   Future<void> scanExisting() async {
     if (kIsWeb) {
       // 恢复上次授权的目录（只查权，绝不弹框），扫一遍文件名把
@@ -156,7 +159,17 @@ class Downloader extends ChangeNotifier {
       final dir = await targetDirectory();
       await for (final entity in dir.list()) {
         if (entity is! File) continue;
-        final stem = _stemOfFileName(entity.uri.pathSegments.last);
+        final name = entity.uri.pathSegments.last;
+        // 上次进程被杀（任务管理器结束、崩溃、断电）时来不及删的中间文件。
+        // 启动这一刻不可能有下载在跑，直接清掉 —— 不清的话会一直占着
+        // 几十 MB，占的还是一首 WAV 那么多。
+        if (name.endsWith('.part') || _convArtifact.hasMatch(name)) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+          continue;
+        }
+        final stem = _stemOfFileName(name);
         if (stem != null) _downloadedStems.add(stem);
       }
       notifyListeners();
@@ -698,14 +711,17 @@ class Downloader extends ChangeNotifier {
       // 改完名再写元数据：标签嵌入失败时，删掉的应该是原音频而不是标签
       await _embedTags(target, tag, fileName);
       return target.path;
-    } catch (e) {
+    } finally {
+      // 成功也要清中间文件。没转码时 part 已经被 rename 成正式文件，
+      // 这里什么都不剩；**转码时 rename 的是 .conv 产物，part 还是源
+      // 文件的临时副本** —— 只在失败路径清理的话，成功后就会白留一份
+      // 几十 MB 的「歌名.mp3.part」（实测踩到过）。
       for (final file in [part, convertedFile]) {
         if (file == null) continue;
         try {
           if (await file.exists()) await file.delete();
         } catch (_) {}
       }
-      rethrow;
     }
   }
 
