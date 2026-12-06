@@ -68,6 +68,12 @@ class DownloadButton extends StatelessWidget {
         final done = state.isDone || downloader.isDownloaded(track);
         final queued = state.isQueued;
 
+        final hint = done
+            ? '已在本地（长按 / 右键可另存其它格式）'
+            : queued
+                ? '排队中'
+                : '下载（长按或右键选择格式）';
+
         final button = IconButton(
           // 排队中的歌点了没反应（download 会拒绝重入），干脆禁用
           onPressed: queued ? null : () => _start(context),
@@ -80,19 +86,23 @@ class DownloadButton extends StatelessWidget {
                     : Icons.download_outlined,
           ),
           color: done ? scheme.primary : null,
-          tooltip: done
-              ? '已在本地（长按 / 右键可另存其它格式）'
-              : queued
-                  ? '排队中'
-                  : '下载（长按或右键选择格式）',
+          // 不用 IconButton 自带的 tooltip：它在**所有平台**上默认把长按
+          // 当作「显示提示」（Tooltip._defaultTriggerMode = longPress），
+          // 长按手势会被它抢走，我们外面那层 GestureDetector 收不到事件。
+          // 桌面端靠右键走，看不出来；触屏上就成了「长按没反应」。
+          tooltip: null,
         );
 
         // 点击 = 按默认格式下载；长按（触屏）/ 右键（鼠标）弹格式选择。
-        // IconButton 自己不认这两种手势，包一层 GestureDetector 不会抢走点击。
+        // tooltip 改成手动触发，悬浮时照常显示，长按则让给格式菜单。
         return GestureDetector(
           onLongPress: queued ? null : () => _pickFormat(context),
           onSecondaryTap: queued ? null : () => _pickFormat(context),
-          child: button,
+          child: Tooltip(
+            message: hint,
+            triggerMode: TooltipTriggerMode.manual,
+            child: button,
+          ),
         );
       },
     );
