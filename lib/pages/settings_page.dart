@@ -12,6 +12,7 @@ import '../music_store.dart';
 import '../siren_api.dart';
 import '../storage.dart';
 import '../storage_usage.dart';
+import '../theme_seed.dart';
 import '../widgets/bili_login_sheet.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/mini_player.dart';
@@ -74,6 +75,54 @@ class _SettingsPageState extends State<SettingsPage> {
       context,
     ).showSnackBar(SnackBar(content: Text(message)));
   }
+
+  /// 主题色。选完直接写 notifier，`MaterialApp` 会跟着重建整套配色。
+  Future<void> _pickThemeSeed() async {
+    final choice = await showDialog<Color>(
+      context: context,
+      builder: (dialogContext) {
+        final theme = Theme.of(dialogContext);
+        final current = ThemeSeedStore.value;
+        return SimpleDialog(
+          title: const Text('主题色'),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Text(
+                '整套配色都由这一颗色推导：主色、按钮、选中态、进度条都会跟着变。',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                  height: 1.4,
+                ),
+              ),
+            ),
+            for (final seed in themeSeeds)
+              ListTile(
+                leading: _seedDot(theme, seed.color),
+                title: Text(seed.name),
+                trailing: seed.color == current
+                    ? Icon(Icons.check, color: theme.colorScheme.primary)
+                    : null,
+                onTap: () => Navigator.of(dialogContext).pop(seed.color),
+              ),
+          ],
+        );
+      },
+    );
+    if (choice == null) return;
+    await ThemeSeedStore.set(choice);
+  }
+
+  /// 一个实心色点。套一圈描边，白色/近白色在浅色背景上才看得见。
+  Widget _seedDot(ThemeData theme, Color color) => Container(
+    width: 28,
+    height: 28,
+    decoration: BoxDecoration(
+      color: color,
+      shape: BoxShape.circle,
+      border: Border.all(color: theme.colorScheme.outlineVariant),
+    ),
+  );
 
   /// 默认下载格式。列表里点选，值写进 [DownloadFormatStore]，
   /// 设置页和下载按钮都通过 notifier 立即跟着变。
@@ -308,6 +357,22 @@ class _SettingsPageState extends State<SettingsPage> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          Text('外观', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 4),
+          ValueListenableBuilder<Color>(
+            valueListenable: ThemeSeedStore.notifier,
+            builder: (context, seed, _) => ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: _seedDot(theme, seed),
+              title: const Text('主题色'),
+              subtitle: Text(
+                '${ThemeSeedStore.nameOf(seed)} · 由这一颗色推导整套配色',
+              ),
+              trailing: const Icon(Icons.chevron_right, size: 20),
+              onTap: _pickThemeSeed,
+            ),
+          ),
+          const SizedBox(height: 24),
           Text('接口代理', style: theme.textTheme.titleMedium),
           const SizedBox(height: 4),
           Text(

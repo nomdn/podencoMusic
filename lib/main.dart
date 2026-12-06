@@ -18,6 +18,7 @@ import 'package:window_manager/window_manager.dart';
 
 
 import 'backup_restore.dart';
+import 'app_theme.dart';
 import 'download_format.dart';
 import 'downloader.dart';
 import 'bili_store.dart';
@@ -34,6 +35,7 @@ import 'playlist_model.dart';
 import 'siren_api.dart';
 import 'storage.dart';
 import 'music_store.dart';
+import 'theme_seed.dart';
 /// 托盘与窗口管理相关的桌面开关。window_manager / system_tray 都没有
 /// 移动端实现，Android/iOS/Web 上整套逻辑必须跳过。
 /// kIsWeb 短路在前面：Web 上 dart:io 的 Platform 桩一碰就抛。
@@ -74,6 +76,9 @@ Future<void> main() async {
 
   // 默认下载格式（保持原格式 / MP3 / WAV）。下载按钮点一下就用它
   await DownloadFormatStore.load();
+
+  // 主题种子色：要在首帧之前读出来，否则会先闪一下默认琥珀色
+  await ThemeSeedStore.load();
 
   // 扫一遍下载目录，把已经下过的歌记下来。这个可以慢慢来，不阻塞启动。
   unawaited(downloader.scanExisting());
@@ -564,8 +569,9 @@ void _registerDebugFileHooks() {
 /// 应用外壳。只干两件事：定主题、指定首页。
 ///
 /// 主题特意保持 Material 3 默认外观 —— 不改圆角、不改字体、不叠渐变。
-/// 只给了颗琥珀色种子（跟塞壬的黄色调对得上），其余配色由 M3 自己推导。
-class PodencoApp extends StatelessWidget {
+/// 种子色用户可在设置页改（默认是琥珀，跟塞壬的黄色调对得上），
+/// 其余配色全由 M3 从这一颗色推导。
+class PodencoApp extends StatefulWidget {
   const PodencoApp({super.key});
 
   /// 调试查询串钩子要在 runApp 之后主动 push 视频页，需要一个外层能抓到的
@@ -574,25 +580,41 @@ class PodencoApp extends StatelessWidget {
       GlobalKey<NavigatorState>();
 
   @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Podenco Music',
-      debugShowCheckedModeBanner: false,
-      navigatorKey: navigatorKey,
-      theme: _build(Brightness.light),
-      darkTheme: _build(Brightness.dark),
-      // 跟随系统。桌面上想在标题栏里切换的话，把这里改成固定值即可。
-      themeMode: ThemeMode.system,
-      home: const HomePage(),
-    );
+  State<PodencoApp> createState() => _PodencoAppState();
+}
+
+class _PodencoAppState extends State<PodencoApp> {
+  // 种子色一变就要重新推导整套配色（ColorScheme.fromSeed 要做 HCT 量化，
+  // 一次几毫秒）。缓存在这里，免得每次 build 都算两遍。
+  Color? _builtFor;
+  ThemeData? _light;
+  ThemeData? _dark;
+
+  void _ensureTheme(Color seed) {
+    if (seed == _builtFor) return;
+    _builtFor = seed;
+    _light = appTheme(seed, Brightness.light);
+    _dark = appTheme(seed, Brightness.dark);
   }
 
-  ThemeData _build(Brightness brightness) {
-    return ThemeData(
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: const Color(0xFFE8B33C),
-        brightness: brightness,
-      ),
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<Color>(
+      valueListenable: ThemeSeedStore.notifier,
+      builder: (context, seed, _) {
+        _ensureTheme(seed);
+        return MaterialApp(
+          title: 'Podenco Music',
+          debugShowCheckedModeBanner: false,
+          navigatorKey: PodencoApp.navigatorKey,
+          theme: _light,
+          darkTheme: _dark,
+          // 跟随系统。桌面上想在标题栏里切换的话，把这里改成固定值即可。
+          // 换种子色时 MaterialApp 内部的 AnimatedTheme 会做一次颜色过渡。
+          themeMode: ThemeMode.system,
+          home: const HomePage(),
+        );
+      },
     );
   }
 }
