@@ -263,6 +263,42 @@ class BiliApi {
     }
   }
 
+  /// 问服务端：本地这份凭证还认得出人吗？
+  ///
+  /// [BiliModel.loggedIn] 只检查存档里有没有 mid —— 那只证明**曾经**登录
+  /// 成功过。B站 那边可能早就把 SESSDATA 作废了（改密、退出全部设备、
+  /// 异地登录触发风控都会），之后每个请求都按匿名下发，界面却还写着
+  /// 「已登录」。最典型的症状就是清晰度只剩 480P/720P、收藏是空的、
+  /// 评论发出去报「需要登录」—— 用户根本看不出是凭证的问题。
+  ///
+  /// 返回 null = 问不出来（断网 / 超时 / 反代模式下看不出来）。这种情况
+  /// **不要**动登录态：宁可留着假登录，也不能因为一次网络抖动把人踢下线。
+  static Future<bool?> probeSession() async {
+    if (proxyEnabled) {
+      // 反代模式下凭证在服务端，客户端手上可能一个 cookie 都没有，
+      // 只能问那张会话票还在不在
+      if (_sid == null) return null;
+      return sessionKnown();
+    }
+    if (_cookieHeader.isEmpty) return false;
+    try {
+      final res = await _client
+          .get(Uri.parse('$_api/x/web-interface/nav'), headers: _headers())
+          .timeout(_timeout);
+      if (res.statusCode != 200) return null;
+      final json = jsonDecode(utf8.decode(res.bodyBytes));
+      if (json is! Map) return null;
+      final data = json['data'];
+      if (data is Map && data['isLogin'] == true) return true;
+      // 只认 -101「账号未登录」这一种明确答复；-352 之类是风控，
+      // 不代表凭证失效，误杀会把好好的登录态清掉
+      if ((json['code'] as num?)?.toInt() == -101) return false;
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 从反代会话里取 csrf（bili_jct）。
   ///
   /// 走反代时浏览器读不到扫码响应的 Set-Cookie，客户端本地 session.cookie
@@ -800,7 +836,8 @@ class BiliApi {
       referer: referer,
     );
 
-    final urls = _pickAudioUrls(play);
+    // 播放器 / 音频下载：按码率挑，Hi-Res 能播就播（libmpv 认 flac）
+    final urls = pickAudioUrls(play);
     if (urls.isEmpty) throw const BiliException('未检索到可用音轨，该影像无音频流');
 
     // 缓存里存的是上游原始地址：反代地址是可配置的，改配置后不能拿到旧前缀
@@ -817,7 +854,13 @@ class BiliApi {
   static Future<String> audioUrl(String bvid) async =>
       (await audioUrls(bvid)).first;
 
-  static List<String> _pickAudioUrls(dynamic play) {
+  /// 从 playurl 结果里挑音轨地址（主地址 + 备用节点）。
+  ///
+  /// [preferAac]：只有视频下载要传 true —— 原生合流（MediaMuxer）只认 AAC，
+  /// 选到 flac / ec-3 会白下一整条音轨再掉档。播放器和音频下载保持按码率
+  /// 挑，免得哪天接口把 Hi-Res 塞进 dash.audio 时播放器也跟着降成 AAC。
+  @visibleForTesting
+  static List<String> pickAudioUrls(dynamic play, {bool preferAac = false}) {
     final urls = <String>[];
     void add(dynamic value) {
       if (value is String && value.isNotEmpty && !urls.contains(value)) {
@@ -830,12 +873,20 @@ class BiliApi {
       if (dash is Map) {
         final audio = dash['audio'];
         if (audio is List && audio.isNotEmpty) {
+          // preferAac 时 AAC（mp4a）排前，同一档内再按码率从高到低；
+          // 否则只按码率。说明见函数注释。
+          int aacFirst(Map t) => !preferAac ||
+                  '${t['codecs'] ?? ''}'.startsWith('mp4a')
+              ? 0
+              : 1;
           final tracks = audio.whereType<Map>().toList()
-            ..sort(
-              (a, b) => ((b['bandwidth'] as num?)?.toInt() ?? 0).compareTo(
+            ..sort((a, b) {
+              final byCodec = aacFirst(a).compareTo(aacFirst(b));
+              if (byCodec != 0) return byCodec;
+              return ((b['bandwidth'] as num?)?.toInt() ?? 0).compareTo(
                 (a['bandwidth'] as num?)?.toInt() ?? 0,
-              ),
-            );
+              );
+            });
           final best = tracks.first;
           add(best['baseUrl'] ?? best['base_url']);
           final backups = best['backupUrl'] ?? best['backup_url'];
@@ -932,6 +983,35 @@ class BiliApi {
     120: '4K',
   };
 
+  /// 把 `accept_quality` / `accept_description` 裁到「实际下发档」以内。
+  ///
+  /// `accept_quality` 说的是「这个视频有哪些档」，不是「你的账号拿得到哪些」：
+  /// 匿名时它照样写着 1080P+/4K，选了还是回 720P。菜单照它渲染就会列出
+  /// 一堆点了没反应的项 —— 用户以为切换失败，其实是根本没这权限。
+  @visibleForTesting
+  static ({List<int> accept, List<String> desc}) capAccept({
+    required List<int> accept,
+    required List<String> desc,
+    required int actual,
+  }) {
+    if (accept.every((q) => q <= actual)) {
+      return (accept: accept, desc: desc);
+    }
+    final kept = [
+      for (var i = 0; i < accept.length; i++)
+        if (accept[i] <= actual) i,
+    ];
+    return (
+      accept: [for (final i in kept) accept[i]],
+      desc: [
+        for (final i in kept)
+          i < desc.length && desc[i].isNotEmpty
+              ? desc[i]
+              : (qualityLabels[accept[i]] ?? '${accept[i]}P'),
+      ],
+    );
+  }
+
   static Future<BiliVideoStream> videoStream(
     String bvid, {
     int qn = 64,
@@ -1002,14 +1082,23 @@ class BiliApi {
           // 更高档位一律降级），把「实际给的」和「还能选的」一起带回去，
           // 菜单按真实可用项渲染，不要列拿不到的档。
           final actual = (play['quality'] as num?)?.toInt() ?? qn;
-          final accept = (play['accept_quality'] as List?)
+          var accept =
+              (play['accept_quality'] as List?)
                   ?.map((e) => (e as num).toInt())
                   .toList() ??
               [actual];
-          final desc = (play['accept_description'] as List?)
+          var desc =
+              (play['accept_description'] as List?)
                   ?.map((e) => e.toString())
                   .toList() ??
               const <String>[];
+          // 匿名时 `accept_quality` 里那堆高档位其实拿不到，先裁掉；
+          // 登录后服务端给的本来就是「账号够得着的档」，不用动
+          if (!hasSession) {
+            final capped = capAccept(accept: accept, desc: desc, actual: actual);
+            accept = capped.accept;
+            desc = capped.desc;
+          }
           return (
             url: _mediaUrl(bvid, url, 'video'),
             audioUrl: null,
@@ -1167,8 +1256,9 @@ class BiliApi {
     final dash = data?['dash'];
     if (dash is! Map) throw const BiliException('该影像没有可下载的高清流');
 
-    final video = _pickVideoStreams(dash['video'], preferQn);
-    final audio = _pickAudioUrls(play);
+    final video = pickVideoStreams(dash['video'], preferQn);
+    // 下载要原生合流，只认 AAC
+    final audio = pickAudioUrls(play, preferAac: true);
     if (video.isEmpty || audio.isEmpty) {
       throw const BiliException('未检索到可用的视频轨或音轨');
     }
@@ -1183,7 +1273,8 @@ class BiliApi {
   }
 
   /// 从 dash 的视频轨里挑指定画质（优先 avc 编码，兼容性最好）。
-  static List<String> _pickVideoStreams(dynamic raw, int preferQn) {
+  @visibleForTesting
+  static List<String> pickVideoStreams(dynamic raw, int preferQn) {
     if (raw is! List) return const [];
     final items = raw.whereType<Map>();
     // 先按目标画质过滤，退而求其次再拿最高可用
@@ -1194,17 +1285,25 @@ class BiliApi {
             .compareTo((a['id'] as num?)?.toInt() ?? 0));
       wanted = sorted;
     }
-    // avc（H.264）排前：ffmpeg 合并后各播放器都能硬解；hevc/av01 兼容性差
+    // 编码排序 avc（H.264）→ hevc → 其它（av01 等）：avc 各播放器都能硬解；
+    // 4K / 1080P+ 常常没有 avc，这时要 hevc 排在 av01 前 —— Android 原生合流
+    // 只认 avc / hevc，av01 排前会直接合流失败、掉回 720P。
+    int codecRank(Map v) {
+      final c = v['codecs']?.toString() ?? '';
+      if (c.startsWith('avc')) return 0;
+      if (c.startsWith('hev') || c.startsWith('hvc')) return 1;
+      return 2;
+    }
+
     final urls = <String>[];
     void add(Map v) {
       final u = v['baseUrl'] ?? v['base_url'];
       if (u is String && u.isNotEmpty && !urls.contains(u)) urls.add(u);
     }
-    for (final v in wanted) {
-      if ((v['codecs']?.toString() ?? '').startsWith('avc')) add(v);
-    }
-    for (final v in wanted) {
-      if (!(v['codecs']?.toString() ?? '').startsWith('avc')) add(v);
+    for (var rank = 0; rank <= 2; rank++) {
+      for (final v in wanted) {
+        if (codecRank(v) == rank) add(v);
+      }
     }
     return urls;
   }

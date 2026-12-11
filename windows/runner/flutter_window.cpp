@@ -132,16 +132,38 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       const DWORD exit_code = payload->exit_code;
       payload.reset();
 
+      // 子进程的 stdout 和 stderr 共用一条管道，输出里可能混着杂讯。
+      // 只认独占一行、以 "OK " / "ERR " 开头的那行；其余内容一律不回显 ——
+      // 原样当错误信息显示出去，里面可能就带着 Cookie。
+      std::wstring ok_line;
+      std::wstring err_line;
+      bool has_ok = false;
+      size_t start = 0;
+      while (start <= output.size()) {
+        size_t end = output.find(L'\n', start);
+        if (end == std::wstring::npos) {
+          end = output.size();
+        }
+        std::wstring line = output.substr(start, end - start);
+        while (!line.empty() && (line.back() == L'\r' || line.back() == L' ')) {
+          line.pop_back();
+        }
+        if (line.rfind(L"OK ", 0) == 0) {
+          ok_line = line.substr(3);
+          has_ok = true;
+        } else if (line.rfind(L"ERR ", 0) == 0) {
+          err_line = line.substr(4);
+        }
+        start = end + 1;
+      }
+
       if (exit_code == 2) {
         // 用户主动关窗：当作放弃，不是失败
         result->Success(flutter::EncodableValue());
-      } else if (exit_code == 0 && output.rfind(L"OK ", 0) == 0) {
-        result->Success(flutter::EncodableValue(WideToUtf8(output.substr(3))));
+      } else if (exit_code == 0 && has_ok && !ok_line.empty()) {
+        result->Success(flutter::EncodableValue(WideToUtf8(ok_line)));
       } else {
-        std::string text = WideToUtf8(output);
-        if (text.rfind("ERR ", 0) == 0) {
-          text = text.substr(4);
-        }
+        std::string text = WideToUtf8(err_line);
         if (text.empty()) {
           text = "登录窗口异常退出";
         }

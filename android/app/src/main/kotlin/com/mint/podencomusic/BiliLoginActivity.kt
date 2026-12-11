@@ -91,8 +91,17 @@ class BiliLoginActivity : Activity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
         setContentView(buildContentView())
-        webView.loadUrl(LOGIN_URL)
-        handler.postDelayed(cookiePoller, POLL_MS)
+
+        // 先清掉 WebView 里上一次登录留下的 Cookie 再开页面：否则轮询 0.7 秒内
+        // 就读到旧的 SESSDATA，直接关窗交回旧账号 —— 想换号换不了，旧凭证失效
+        // 后更是每次都「凭证已失效」。和 Windows 端每次清空 WebView2 目录一个道理。
+        // 应用自己的登录态存在 Dart 侧，这里清的只是 WebView 的 Cookie 罐。
+        CookieManager.getInstance().removeAllCookies {
+            if (finished || isDestroyed) return@removeAllCookies
+            CookieManager.getInstance().flush()
+            webView.loadUrl(LOGIN_URL)
+            handler.postDelayed(cookiePoller, POLL_MS)
+        }
     }
 
     private fun newWebView(): WebView {

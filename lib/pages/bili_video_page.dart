@@ -6,9 +6,11 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../bili_api.dart';
+import '../bili_store.dart';
 import '../player_model.dart';
 import '../video/video_playback.dart';
 import '../widgets/bili_danmaku_overlay.dart';
+import '../widgets/bili_login_sheet.dart';
 import '../widgets/bili_reply_section.dart';
 import '../widgets/bili_video_download_button.dart';
 import '../widgets/copyable_text.dart';
@@ -95,6 +97,14 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
   bool _danmakuOn = true;
   static const _danmakuKey = 'bili_danmaku_on_v1';
 
+  /// 服务端**实际**给的档位。和 [_qn]（用户想要的）经常对不上：
+  /// 匿名请求 1080P，B站 只回 480P。菜单里标「当前」用的是它。
+  int _actualQuality = 64;
+
+  /// 清晰度菜单里「登录凭证已失效」那一项的返回值。
+  /// 负数当哨兵：真实档位全是正数，撞不上。
+  static const int _entryRelogin = -2;
+
   /// 服务端当前实际能给的档位（未登录只有 720P/360P）。
   List<int> _qualities = const [];
   List<String> _qualityDesc = const [];
@@ -152,6 +162,17 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
     await _load(resumeAt: pos);
   }
 
+  /// 凭证被服务端否掉之后重新登录一次，成功就按当前进度重载。
+  ///
+  /// 登录态一变，能拿到的档位也跟着变（匿名上限 480P，登录后才有 1080P），
+  /// 所以不能只弹个提示了事：必须重新 playurl 一次，否则用户登完还是 480P。
+  Future<void> _relogin() async {
+    final pos = _playback.state.value.position;
+    final ok = await showBiliLoginSheet(context);
+    if (!ok || !mounted) return;
+    await _load(resumeAt: pos > Duration.zero ? pos : null);
+  }
+
   @override
   void dispose() {
     unawaited(_playback.dispose());
@@ -187,6 +208,7 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
       final url = stream.url;
       _qualities = stream.accept;
       _qualityDesc = stream.acceptDesc;
+      _actualQuality = stream.quality;
       _apiRatio = await ratioFuture;
       if (!mounted) return;
 
@@ -248,6 +270,32 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
     }
   }
 
+  /// 菜单里一条档位的文案。接口给的描述优先（B站 会写「高清 1080P」这种），
+  /// 缺了用内置表兜底；服务端实际正在用的那条标「当前」。
+  String _labelAt(int index) {
+    final qn = _qualities[index];
+    final desc = index < _qualityDesc.length && _qualityDesc[index].isNotEmpty
+        ? _qualityDesc[index]
+        : (BiliApi.qualityLabels[qn] ?? '${qn}P');
+    return qn == _actualQuality ? '$desc（当前）' : desc;
+  }
+
+  /// 菜单底部那行解释：为什么只有这些档位。
+  ///
+  /// 三种情况分开说，因为用户要做的事完全不同：未登录要去登录、凭证失效
+  /// 要重新登录、已登录却仍没有高档位是权限或片源问题（不怪用户）。
+  String _qualityHint() {
+    final actual = BiliApi.qualityLabels[_actualQuality] ?? '${_actualQuality}P';
+    if (!BiliApi.hasSession) {
+      return '未登录：B站 只给到 $actual，登录后最高 1080P';
+    }
+    final best = _qualities.isEmpty ? _actualQuality : _qualities.first;
+    if (best < 80) {
+      return '最高 $actual：1080P+ 与 4K 需大会员，或该视频未提供';
+    }
+    return _playback.hasAudioTrack ? 'DASH 音视频分流已启用' : '该视频只提供合并流（MP4）';
+  }
+
   /// 遮罩上的一次点击：既是「开始播放」的意图，也是浏览器认可的用户手势。
   Future<void> _startPlayback() async {
     setState(() => _needsTap = false);
@@ -285,39 +333,42 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
             ),
           ),
           PopupMenuButton<int>(
-            tooltip: '清晰度',
+            // 和下面下载按钮里的清晰度菜单区分开：这里换的是播放档位，
+            // 那里换的是下载档位，两处同名会让人以为是一个东西。
+            tooltip: '播放清晰度',
             icon: const Icon(Icons.high_quality, size: 22),
             initialValue: _qn,
-            onSelected: (v) => unawaited(_switchQuality(v)),
+            onSelected: (v) {
+              if (v == _entryRelogin) {
+                unawaited(_relogin());
+                return;
+              }
+              unawaited(_switchQuality(v));
+            },
             itemBuilder: (_) => [
-              // 只列服务端真能给的档位：未登录上限 720P，列 1080P 只会
-              // 让用户选了却拿到同样的 720P。
+              // 只列服务端真能给的档位：匿名请求上限 480P，列 1080P 只会
+              // 让用户选了却拿到同样的 480P。
               if (_qualities.isEmpty)
                 const PopupMenuItem<int>(value: 64, child: Text('720P'))
               else
                 for (var i = 0; i < _qualities.length; i++)
                   PopupMenuItem<int>(
                     value: _qualities[i],
-                    child: Text(
-                      i < _qualityDesc.length
-                          ? _qualityDesc[i]
-                          : BiliApi.qualityLabels[_qualities[i]] ??
-                                '${_qualities[i]}',
-                    ),
+                    child: Text(_labelAt(i)),
                   ),
               const PopupMenuDivider(),
+              // 凭证失效时把重登入口放进这个菜单：用户正是在这里发现
+              // 「怎么只有 480P」，再让他去设置页翻一遍不现实
+              if (biliModel.sessionDropped)
+                const PopupMenuItem<int>(
+                  value: _entryRelogin,
+                  child: Text('登录凭证已失效 · 点此重新登录'),
+                ),
               // 说明当前处在哪条路上，免得以为是我藏了高档位
               PopupMenuItem<int>(
                 value: -1,
                 enabled: false,
-                child: Text(
-                  !BiliApi.hasSession
-                      ? '未登录上限 720P · 登录后可到 1080P'
-                      : (_playback.hasAudioTrack
-                            ? 'DASH 音视频分流已启用'
-                            : '该视频只提供合并流（MP4）'),
-                  style: const TextStyle(fontSize: 11),
-                ),
+                child: Text(_qualityHint(), style: const TextStyle(fontSize: 11)),
               ),
             ],
           ),
@@ -464,7 +515,8 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
               ),
             ),
             _Controls(playback: _playback),
-            _DanmakuSendBar(clock: _playback.state, bvid: widget.bvid),
+            // 下载入口紧跟播放器，别排到发弹幕输入框后面 —— 那一行是「对这个
+            // 视频做什么」，和进度条、倍速属于同一组操作。
             BiliVideoDownloadButton(
               bvid: widget.bvid,
               title: widget.title,
@@ -475,6 +527,7 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
               qualities: _qualities,
               qualityLabels: _qualityDesc,
             ),
+            _DanmakuSendBar(clock: _playback.state, bvid: widget.bvid),
             const Divider(height: 1),
             BiliReplySection(key: _replyKey, bvid: widget.bvid),
           ],

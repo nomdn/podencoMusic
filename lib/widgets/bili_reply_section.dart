@@ -52,7 +52,18 @@ class BiliReplySectionState extends State<BiliReplySection> {
 
   /// 父页滚到接近底部时调用。没有下一页、或者已经在加载，就当没这回事。
   void loadMore() {
+    if (_loading || _nextPage == null || _autoPageBlocked) return;
+    unawaited(_load(_nextPage!));
+  }
+
+  /// 翻页失败后自动翻页就停下：失败不会清掉 _nextPage，滚动事件又几乎每帧
+  /// 都来，不拦住的话断网时会一帧一个请求、错误提示来回闪。
+  /// 用户点「重试」才放开。
+  bool _autoPageBlocked = false;
+
+  void _retryMore() {
     if (_loading || _nextPage == null) return;
+    setState(() => _autoPageBlocked = false);
     unawaited(_load(_nextPage!));
   }
 
@@ -66,32 +77,37 @@ class BiliReplySectionState extends State<BiliReplySection> {
       final result = await BiliApi.fetchReplies(widget.bvid, page: page);
       if (!mounted) return;
       setState(() {
+        // 列表按 rpid 当 key，同一个 rpid 绝不能出现两次：自己刚发的那条
+        // 常在后面几页又被接口返回一次，热度排序变动时前后两页也会重叠。
         if (page == 1) {
+          _replies.clear();
+          final seen = <String>{for (final r in result.replies) r.rpid};
           // 自己刚发的置顶保留：接口返回里已经有了就按 rpid 去重，
           // 不然会出现两条一模一样的「刚刚」。
-          _replies
-            ..clear()
-            ..addAll(_justSent.where(
-              (mine) => !result.replies.any((r) => r.rpid == mine.rpid),
-            ))
-            ..addAll(result.replies);
+          _replies.addAll(_justSent.where((mine) => seen.add(mine.rpid)));
+          final added = <String>{};
+          _replies.addAll(result.replies.where((r) => added.add(r.rpid)));
         } else {
-          _replies.addAll(result.replies);
+          final seen = <String>{for (final r in _replies) r.rpid};
+          _replies.addAll(result.replies.where((r) => seen.add(r.rpid)));
         }
         _nextPage = result.nextPage;
         _loading = false;
+        _autoPageBlocked = false;
       });
     } on BiliException catch (e) {
       if (!mounted) return;
       setState(() {
         _error = e.message;
         _loading = false;
+        if (page > 1) _autoPageBlocked = true;
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _error = '评论加载失败：$e';
         _loading = false;
+        if (page > 1) _autoPageBlocked = true;
       });
     }
   }
@@ -242,6 +258,18 @@ class BiliReplySectionState extends State<BiliReplySection> {
             const Padding(
               padding: EdgeInsets.all(16),
               child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+            )
+          else if (_autoPageBlocked && _nextPage != null)
+            // 翻页失败：自动翻页已暂停，等用户手动重试
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              child: Center(
+                child: OutlinedButton.icon(
+                  onPressed: _retryMore,
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: const Text('加载失败，点此重试'),
+                ),
+              ),
             )
           else if (_nextPage == null && _replies.isNotEmpty)
             Padding(

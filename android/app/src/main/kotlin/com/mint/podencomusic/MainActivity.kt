@@ -15,6 +15,8 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -26,6 +28,7 @@ import io.flutter.plugin.common.MethodChannel
 import rikka.shizuku.Shizuku
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.concurrent.Executors
 
 /**
  * 把下载好的音频放进系统 Music 目录。
@@ -57,8 +60,15 @@ class MainActivity : AudioServiceActivity() {
     /** 等用户在 Shizuku 授权框点完后要回话的通道结果 */
     private var pendingShizukuResult: MethodChannel.Result? = null
 
-    /** 等网页登录页返回 Cookie 的通道结果 */
-    private var pendingBiliLogin: MethodChannel.Result? = null
+    /** 主线程 Handler：后台线程做完 IO 后回到这里调 result（通道回包必须在主线程）。 */
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * 文件 IO（合流、复制进 MediaStore）放这里跑。MethodChannel 回调在主线程，
+     * 几百 MB 的视频同步读写几秒就会触发 ANR。单线程：同一时间只做一件，
+     * 不会两个任务抢同一个临时文件。
+     */
+    private val ioExecutor = Executors.newSingleThreadExecutor()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -75,7 +85,7 @@ class MainActivity : AudioServiceActivity() {
                     "hasPermission" -> result.success(hasStoragePermission())
                     "getFreeSpace" -> result.success(getFreeSpace())
                     "openMusicFolder" -> result.success(openMusicFolder())
-                    "openVideoFolder" -> result.success(openFolderIn(Environment.DIRECTORY_MOVIES))
+                    "openVideoFolder" -> result.success(openVideoFolder())
                     "openExportFolder" -> result.success(openFolderIn(Environment.DIRECTORY_DOWNLOADS))
                     "ensureNotificationPermission" -> {
                         ensureNotificationPermission()
@@ -220,23 +230,28 @@ class MainActivity : AudioServiceActivity() {
     }
 
     private fun runSave(job: PendingSave) {
-        try {
-            val location = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                if (job.isVideo) {
-                    saveVideoWithMediaStore(job.sourcePath, job.fileName, job.mimeType)
+        // 复制整个文件进 MediaStore 是阻塞 IO，放后台线程，回包切回主线程
+        ioExecutor.execute {
+            try {
+                val location = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    if (job.isVideo) {
+                        saveVideoWithMediaStore(job.sourcePath, job.fileName, job.mimeType)
+                    } else {
+                        saveWithMediaStore(job.sourcePath, job.fileName, job.mimeType)
+                    }
                 } else {
-                    saveWithMediaStore(job.sourcePath, job.fileName, job.mimeType)
+                    if (job.isVideo) {
+                        saveVideoWithFile(job.sourcePath, job.fileName, job.mimeType)
+                    } else {
+                        saveWithFile(job.sourcePath, job.fileName)
+                    }
                 }
-            } else {
-                if (job.isVideo) {
-                    saveVideoWithFile(job.sourcePath, job.fileName, job.mimeType)
-                } else {
-                    saveWithFile(job.sourcePath, job.fileName)
+                mainHandler.post { job.result.success(location) }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    job.result.error("save_failed", e.message ?: "保存失败", null)
                 }
             }
-            job.result.success(location)
-        } catch (e: Exception) {
-            job.result.error("save_failed", e.message ?: "保存失败", null)
         }
     }
 
@@ -265,16 +280,21 @@ class MainActivity : AudioServiceActivity() {
             return
         }
 
-        try {
-            muxDashToMp4(videoPath, audioPath, outputPath)
-            result.success(outputPath)
-        } catch (e: Exception) {
-            // 中途失败别在缓存里留一个半截的 mp4
+        // 几百 MB 的 sample 读写在主线程上会 ANR，挪到 IO 线程
+        ioExecutor.execute {
             try {
-                File(outputPath).delete()
-            } catch (_: Exception) {
+                muxDashToMp4(videoPath, audioPath, outputPath)
+                mainHandler.post { result.success(outputPath) }
+            } catch (e: Exception) {
+                // 中途失败别在缓存里留一个半截的 mp4
+                try {
+                    File(outputPath).delete()
+                } catch (_: Exception) {
+                }
+                mainHandler.post {
+                    result.error("mux_failed", e.message ?: "原生合流失败", null)
+                }
             }
-            result.error("mux_failed", e.message ?: "原生合流失败", null)
         }
     }
 
@@ -455,11 +475,17 @@ class MainActivity : AudioServiceActivity() {
         )?.use { cursor ->
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(0)
-                contentResolver.delete(
-                    ContentUris.withAppendedId(collection, id),
-                    null,
-                    null,
-                )
+                // 卸载重装后旧条目不归新安装所有，删除会抛 SecurityException。
+                // 删不掉就留着：下面的 insert 会被 MediaStore 自动改名（xxx (1).mp4），
+                // 不能因为旧副本删不了就让这次下载整体失败。
+                try {
+                    contentResolver.delete(
+                        ContentUris.withAppendedId(collection, id),
+                        null,
+                        null,
+                    )
+                } catch (_: SecurityException) {
+                }
             }
         }
 
@@ -889,6 +915,27 @@ class MainActivity : AudioServiceActivity() {
         false
     }
 
+    override fun onDestroy() {
+        // pendingBiliLogin 在 companion 里，不会跟着 Activity 走。真正退出
+        // （isFinishing：任务被划掉、用户退出）时 onActivityResult 再也不会来，
+        // 不清掉的话之后每次点网页登录都回 busy，直到进程重启；Dart 那边的
+        // await 也会一直挂着。回一次 null 当作「用户放弃」。
+        // 系统回收重建（isFinishing 为 false）不动：新实例还要靠它回包。
+        if (isFinishing) {
+            val pending = pendingBiliLogin
+            pendingBiliLogin = null
+            // 引擎这时也可能正在被拆掉，回包失败无所谓，别让它把 onDestroy 带崩
+            try {
+                pending?.success(null)
+            } catch (_: Exception) {
+            }
+        }
+        // shutdown 不打断正在跑的合流 / 归档，只是不再接新任务，线程做完自己退出。
+        // 引擎是缓存的，做完后 post 回主线程的 result 依然送得到 Dart。
+        ioExecutor.shutdown()
+        super.onDestroy()
+    }
+
     companion object {
         private const val CHANNEL = "com.mint.podencomusic/storage"
         private const val BILI_LOGIN_CHANNEL = "com.mint.podencomusic/bili_login"
@@ -900,5 +947,14 @@ class MainActivity : AudioServiceActivity() {
 
         /** OriginOS 原子随身听音源白名单的 settings key（system 表） */
         private const val VIVO_WHITELIST_KEY = "musicwidget_list_pkg_type_key"
+
+        /**
+         * 等网页登录页返回 Cookie 的通道结果。
+         *
+         * 放在 companion 而不是实例字段：登录页开着时 MainActivity 可能被系统回收
+         * 重建，新实例才收得到 onActivityResult。audio_service 缓存了 Flutter
+         * 引擎，这份 Result 在重建后依然有效，留在旧实例上就永远回不了包。
+         */
+        private var pendingBiliLogin: MethodChannel.Result? = null
     }
 }

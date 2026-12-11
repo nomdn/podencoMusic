@@ -160,6 +160,9 @@ class LoginWindow : public Win32Window {
 
   bool Begin();
 
+  // 这扇窗用的 WebView2 配置目录（里面有登录后的 Cookie），关窗后由调用方清掉。
+  const std::wstring& user_data_dir() const { return user_data_dir_; }
+
   // 以错误兑现这次请求并关窗。窗口没能创建时由外面直接调。
   void Fail(const char* message);
 
@@ -595,8 +598,10 @@ LRESULT LoginWindow::MessageHandler(HWND hwnd, UINT const message,
 namespace {
 
 // 结果写 stdout：父进程用管道接着，按 UTF-8 解。
+// 前后各补一个换行，保证 "OK …" / "ERR …" 总是独占一行：stderr 也接在同一条
+// 管道上，WebView2 / CRT 偶尔往里吐的杂讯不会和结果粘成一行。
 void WriteStdout(const std::wstring& text) {
-  const std::string utf8 = Utf16ToUtf8(text);
+  const std::string utf8 = "\n" + Utf16ToUtf8(text) + "\n";
   const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
   if (out == nullptr || out == INVALID_HANDLE_VALUE) {
     return;
@@ -628,6 +633,7 @@ int RunBiliLoginHost(const std::wstring& user_agent, DWORD parent_pid) {
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
   int exit_code = 1;
+  std::wstring data_dir;
   {
     LoginWindow window;
     window.Prepare(user_agent,
@@ -657,8 +663,23 @@ int RunBiliLoginHost(const std::wstring& user_agent, DWORD parent_pid) {
         ::DispatchMessage(&msg);
       }
     }
+    data_dir = window.user_data_dir();
   }
 
   ::CoUninitialize();
+
+  // 登录完 WebView2 目录里就是一份有效的 SESSDATA，别留在 %TEMP% 等下次开窗
+  // 才删。浏览器子进程在控制器关掉后还要一小会儿才退、才放开文件句柄，
+  // 所以删不干净就稍等再试几次。上限约 1.5 秒：父进程要等本进程退出才拿到
+  // 退出码，等太久登录弹层会晚回来；真删不掉下次开窗时 OnCreate 还会再删。
+  if (!data_dir.empty()) {
+    for (int attempt = 0; attempt < 6; ++attempt) {
+      RemoveFolderTree(data_dir);
+      if (::GetFileAttributesW(data_dir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        break;
+      }
+      ::Sleep(250);
+    }
+  }
   return exit_code;
 }

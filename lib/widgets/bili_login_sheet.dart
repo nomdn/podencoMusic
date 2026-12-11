@@ -55,6 +55,9 @@ class _LoginSheetState extends State<_LoginSheet> {
   /// 界面却写着「用手机扫一扫」，用户只能干等 —— 攒够几次就把原因摆出来。
   int _pollErrors = 0;
 
+  /// 扫码登录已经兑现过（setSession + pop），后续迟到的轮询结果一律丢掉。
+  bool _loginHandled = false;
+
   @override
   void initState() {
     super.initState();
@@ -172,10 +175,18 @@ class _LoginSheetState extends State<_LoginSheet> {
 
   void _startPolling(String key) {
     _poll?.cancel();
+    _loginHandled = false;
+    // 每个定时器各自一个「上一轮还在飞」标记：换码后旧定时器的迟到回调
+    // 不会把新定时器的标记清掉。
+    var busy = false;
     _poll = Timer.periodic(const Duration(seconds: 2), (timer) async {
+      // Timer.periodic 不等异步回调结束：网络慢时上一轮还没回来，
+      // 下一轮就又发出去了，两轮同时判定「已完成」会 pop 两次。
+      if (busy || _loginHandled) return;
+      busy = true;
       try {
         final status = await BiliApi.pollQrCode(key);
-        if (!mounted) {
+        if (!mounted || !timer.isActive || _loginHandled) {
           timer.cancel();
           return;
         }
@@ -196,6 +207,9 @@ class _LoginSheetState extends State<_LoginSheet> {
 
         if (status.done) {
           timer.cancel();
+          // 只兑现一次：setSession 和 pop 都不能重复
+          if (_loginHandled) return;
+          _loginHandled = true;
           await biliModel.setSession(status.session);
           if (!mounted) return;
           Navigator.of(context).pop(true);
@@ -218,6 +232,8 @@ class _LoginSheetState extends State<_LoginSheet> {
             _status = '扫码信号读取失败：${e is BiliException ? e.message : e}';
           });
         }
+      } finally {
+        busy = false;
       }
     });
   }

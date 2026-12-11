@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -74,6 +75,12 @@ class BiliModel extends ChangeNotifier {
   BiliSession? _session;
   bool _loaded = false;
 
+  /// 上次启动时服务端明确否掉了本地凭证，登录态已被清掉。
+  ///
+  /// 只为了让界面能说一句「登录已失效，请重新登录」——否则用户看到的就是
+  /// 「我明明登录了，怎么清晰度只有 480P」，然后永远查不到原因。
+  bool _sessionDropped = false;
+
   /// 用户配置的反代地址。空串表示直连B站。
   ///
   /// 这个值只是"用户的意愿"，实际是否生效要看 [proxyActive]：
@@ -93,6 +100,9 @@ class BiliModel extends ChangeNotifier {
 
   BiliSession? get session => _session;
   bool get loggedIn => _session?.isValid ?? false;
+
+  /// 见 [_sessionDropped]。启动时验过、服务端不认的那一次为 true。
+  bool get sessionDropped => _sessionDropped;
 
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -150,8 +160,34 @@ class BiliModel extends ChangeNotifier {
       }
     }
 
+    // 存档里的登录态只证明「曾经登录成功」。B站 作废会话之后，界面照样显示
+    // 已登录，但每个请求都是匿名的：清晰度被降到 480P、收藏空、发不出评论。
+    // 所以启动后要问服务端一次 —— 但**不能等**这次请求：main() 里是
+    // `await biliModel.load()`，卡 15 秒超时等于启动白屏。
     _loaded = true;
     notifyListeners();
+    unawaited(_verifySession());
+  }
+
+  /// 向服务端确认本地凭证还有效，被否掉就清登录态。
+  ///
+  /// 判据只有一条：nav 明确回 -101「账号未登录」。断网、超时、风控
+  /// （-352 之类）一律保持原状 —— 宁可留个假登录，也不能因为网络抖动
+  /// 把用户踢下线。
+  Future<void> _verifySession() async {
+    final session = _session;
+    // 反代模式跳过：凭证在服务端，本地 cookie 可能本来就是空的，
+    // 清本地态等于把用户手上唯一的凭证也丢了
+    if (session == null || _proxyActive) return;
+    final alive = await BiliApi.probeSession();
+    // 探测期间用户可能已经重新登录 / 主动退出，这时不能按旧结论办事
+    if (alive != false || !identical(_session, session)) return;
+    debugPrint('[bili] 服务端已不认这份凭证，清除本地登录态');
+    _session = null;
+    _sessionDropped = true;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_sessionKey);
   }
 
   /// 把 sid 存起来。不存的话每次启动都换一张新票，
