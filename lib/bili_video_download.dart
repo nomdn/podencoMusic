@@ -36,6 +36,7 @@ class BiliVideoDownloadState {
     this.path,
     this.error,
     this.qualityLabel = '',
+    this.merging = false,
   });
 
   final BiliVideoDownloadStatus status;
@@ -47,6 +48,10 @@ class BiliVideoDownloadState {
 
   /// 实际画质文案（"720P" / "1080P" / "4K"），完成后给用户看
   final String qualityLabel;
+
+  /// 两条轨都下完、正在合成 mp4 / 归档进影片库。这一步没有可报的进度，
+  /// 长片要几十秒，界面得说清楚在干什么，不然停在 100% 像卡死。
+  final bool merging;
 }
 
 /// Android 原生 DASH 合流：MediaExtractor + MediaMuxer。
@@ -65,12 +70,14 @@ class VideoMuxer {
   }) async {
     if (!isSupported) return false;
     try {
-      return await _channel.invokeMethod<bool>('muxDashToMp4', {
-            'videoPath': videoPath,
-            'audioPath': audioPath,
-            'outputPath': outputPath,
-          }) ??
-          false;
+      // 原生端成功时回的是输出路径（String），不是 bool —— 用 bool 接会抛
+      // TypeError 被下面吞掉，结果每次都当成合流失败回退 720P。
+      final out = await _channel.invokeMethod<String>('muxDashToMp4', {
+        'videoPath': videoPath,
+        'audioPath': audioPath,
+        'outputPath': outputPath,
+      });
+      return out != null && out.isNotEmpty;
     } catch (e) {
       debugPrint('[bili-video-download] 原生合流失败：$e');
       return false;
@@ -166,7 +173,11 @@ class BiliVideoDownloader extends ChangeNotifier {
         );
         return (
           url: stream.url,
-          label: _qualityLabel(stream.quality > 0 ? stream.quality : wantedQn),
+          // 服务端没给 quality 时别拿请求值冒充：合并流最高就 720P，
+          // 请求 1080P+ 结果写成「1080P+」正是文件头说的「假装下到了」。
+          label: qualityLabelOf(
+            stream.quality > 0 ? stream.quality : (wantedQn < 64 ? wantedQn : 64),
+          ),
         );
       }
 
@@ -175,7 +186,7 @@ class BiliVideoDownloader extends ChangeNotifier {
           final dash = await BiliApi.dashStreams(bvid, preferQn: wantedQn);
           url = dash.videoUrls.first;
           audioUrl = dash.audioUrls.first;
-          label = _qualityLabel(dash.quality > 0 ? dash.quality : wantedQn);
+          label = qualityLabelOf(dash.quality > 0 ? dash.quality : wantedQn);
         } catch (e) {
           // DASH 拿不到（未登录 / 视频本身没有分流）时别直接判失败，
           // 退回 B站合并流，至少 720P 还能下。
@@ -242,6 +253,7 @@ class BiliVideoDownloader extends ChangeNotifier {
               if (_isCancelled(bvid)) return null;
               await _streamToFile(highAudio, audioFile, bvid, 0.5, offset: 0.5);
               if (_isCancelled(bvid)) return null;
+              _publishMerging(bvid);
 
               if (ffmpeg != null) {
                 await _mergeWithFfmpeg(
@@ -274,7 +286,18 @@ class BiliVideoDownloader extends ChangeNotifier {
             await _streamToFile(url, target, bvid, 1);
           }
 
+          // 原生合流 / ffmpeg 一旦开始就停不下来，取消按钮在这期间点下去
+          // 只是记了一笔。合完再看一眼：已取消就别归档，产物也删掉。
+          if (_isCancelled(bvid)) {
+            try {
+              if (await target.exists()) await target.delete();
+            } catch (_) {}
+            return null;
+          }
+
           if (archiveToMediaStore) {
+            // 复制进影片库同样没有进度可报
+            _publishMerging(bvid);
             final saved = await MusicStore.saveVideo(
               sourcePath: target.path,
               fileName: fileName,
@@ -305,6 +328,8 @@ class BiliVideoDownloader extends ChangeNotifier {
       ));
       return location;
     } on _MuxFallback {
+      // 合流期间用户点了取消：别再自动改下 720P
+      if (_isCancelled(bvid)) return null;
       _publish(bvid, const BiliVideoDownloadState());
       return download(
         bvid,
@@ -406,12 +431,19 @@ class BiliVideoDownloader extends ChangeNotifier {
     }
   }
 
-  static String _qualityLabel(int q) {
-    if (q >= 120) return '4K';
-    if (q >= 112) return '1080P';
-    if (q >= 64) return '720P';
-    if (q >= 32) return '480P';
-    return '360P';
+  /// 画质 id → 文案，和播放器共用 [BiliApi.qualityLabels] 一张表，不再各写一份。
+  ///
+  /// 以前这里按区间自己判断：80（1080P）落进 `>= 64` 被写成「720P」，
+  /// 112 又丢了「+」。表里没有的 id（HDR / 杜比视界 / 8K 等）取不超过它的
+  /// 最高已知档位，比瞎猜一个名字靠谱。
+  @visibleForTesting
+  static String qualityLabelOf(int q) {
+    final exact = BiliApi.qualityLabels[q];
+    if (exact != null) return exact;
+    final known = BiliApi.qualityLabels.keys.where((k) => k <= q).toList()
+      ..sort();
+    if (known.isEmpty) return BiliApi.qualityLabels[16] ?? '360P';
+    return BiliApi.qualityLabels[known.last]!;
   }
 
   static String _safeName(String raw) {
@@ -433,6 +465,16 @@ class BiliVideoDownloader extends ChangeNotifier {
     _states[bvid] = BiliVideoDownloadState(
       status: BiliVideoDownloadStatus.running,
       progress: progress,
+    );
+    notifyListeners();
+  }
+
+  /// 进入「合成 / 归档」阶段：进度条转成不定态，按钮文案跟着换。
+  void _publishMerging(String bvid) {
+    _states[bvid] = const BiliVideoDownloadState(
+      status: BiliVideoDownloadStatus.running,
+      progress: 1,
+      merging: true,
     );
     notifyListeners();
   }

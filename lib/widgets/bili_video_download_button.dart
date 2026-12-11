@@ -90,18 +90,32 @@ class _BiliVideoDownloadButtonState extends State<BiliVideoDownloadButton> {
                   width: 16,
                   height: 16,
                   child: CircularProgressIndicator(
-                    value: state.progress > 0 ? state.progress : null,
+                    // 合成 / 归档阶段没有进度可报，转不定态，别停在 100% 像卡死
+                    value: !state.merging && state.progress > 0
+                        ? state.progress
+                        : null,
                     strokeWidth: 2,
                   ),
                 ),
                 const SizedBox(width: 10),
                 Text(
-                  '视频归档中 ${(state.progress * 100).round()}%',
+                  state.merging
+                      ? '正在合成并保存视频…'
+                      : '视频归档中 ${(state.progress * 100).round()}%',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
                 const Spacer(),
                 TextButton(
-                  onPressed: () => biliVideoDownloader.cancel(widget.bvid),
+                  onPressed: () {
+                    biliVideoDownloader.cancel(widget.bvid);
+                    if (state.merging) {
+                      // 合流是一次性的原生调用，中途停不下来；告诉用户会在这一步
+                      // 结束后丢弃，不然点了没反应像是按钮坏了
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('将在当前合成结束后取消并丢弃文件')),
+                      );
+                    }
+                  },
                   child: const Text('取消'),
                 ),
               ],
@@ -128,43 +142,65 @@ class _BiliVideoDownloadButtonState extends State<BiliVideoDownloadButton> {
         String labelOf(int qn) =>
             qualityNames[qn] ?? BiliApi.qualityLabels[qn] ?? '${qn}P';
 
+        // 下载按钮本身就是清晰度入口：点击展开档位菜单，选哪档就按哪档下。
+        // 以前是「按钮 + 旁边一个 HD 图标」，图标和播放页面包上的那个长得
+        // 一模一样、又只有悬停才显示说明，谁都不知道它是干什么的。
+        final primary = Theme.of(context).colorScheme.primary;
         return Align(
           alignment: Alignment.centerLeft,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextButton.icon(
-                onPressed: () => _download(currentQn),
-                icon: const Icon(Icons.video_file_outlined, size: 18),
-                label: Text(
-                  state.status == BiliVideoDownloadStatus.done
-                      ? '重新下载视频（上次 ${state.qualityLabel}）'
-                      : '下载视频 · ${labelOf(currentQn)}',
+          child: PopupMenuButton<int>(
+            tooltip: '选择清晰度并下载',
+            position: PopupMenuPosition.under,
+            initialValue: options.contains(currentQn) ? currentQn : null,
+            onSelected: _download,
+            itemBuilder: (_) => [
+              for (final qn in options)
+                PopupMenuItem<int>(
+                  value: qn,
+                  child: Row(
+                    children: [
+                      Text(labelOf(qn)),
+                      if (qn == currentQn) ...[
+                        const SizedBox(width: 6),
+                        Text(
+                          '当前',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: Theme.of(context).colorScheme.primary,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              const PopupMenuDivider(),
+              const PopupMenuItem<int>(
+                value: -1,
+                enabled: false,
+                child: Text(
+                  '桌面需 ffmpeg · 安卓用原生合流 · 不支持时回退 720P',
+                  style: TextStyle(fontSize: 11),
                 ),
               ),
-              PopupMenuButton<int>(
-                tooltip: '选择下载清晰度',
-                icon: const Icon(Icons.high_quality, size: 18),
-                initialValue: options.contains(currentQn) ? currentQn : null,
-                onSelected: _download,
-                itemBuilder: (_) => [
-                  for (final qn in options)
-                    PopupMenuItem<int>(
-                      value: qn,
-                      child: Text(labelOf(qn)),
-                    ),
-                  const PopupMenuDivider(),
-                  const PopupMenuItem<int>(
-                    value: -1,
-                    enabled: false,
-                    child: Text(
-                      '桌面需 ffmpeg · 安卓用原生合流 · 不支持时回退 720P',
-                      style: TextStyle(fontSize: 11),
-                    ),
+            ],
+            // 图标和文字都露在外面：一眼看出这是「下载」，也看出当前按哪档下。
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.video_file_outlined, size: 18, color: primary),
+                  const SizedBox(width: 8),
+                  Text(
+                    state.status == BiliVideoDownloadStatus.done
+                        ? '重新下载视频（上次 ${state.qualityLabel}）'
+                        : '下载视频 · ${labelOf(currentQn)}',
+                    style: TextStyle(color: primary, fontSize: 14),
                   ),
+                  Icon(Icons.arrow_drop_down, size: 20, color: primary),
                 ],
               ),
-            ],
+            ),
           ),
         );
       },
