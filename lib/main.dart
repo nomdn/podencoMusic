@@ -102,7 +102,13 @@ Future<void> main() async {
   }
 
   _registerDebugExtensions();
-  if (!kIsWeb) _registerDebugFileHooks();
+  // 落盘诊断钩子只在 debug 包，或显式设了 PODENCO_DIAG=1 时开：
+  // 它每秒写临时目录、并且接受任何本地进程写 trigger 文件来控制播放 /
+  // 批量下载，不能默认跟着 release 包走。
+  if (!kIsWeb &&
+      (kDebugMode || Platform.environment['PODENCO_DIAG'] == '1')) {
+    _registerDebugFileHooks();
+  }
 
   // 调试期给 AI/自动化工具留的「手眼」：flutter_skill 在 debug 包里注册
   // VM Service 扩展（点按/滑动/截图/日志，253 个工具），release 包
@@ -493,7 +499,8 @@ void _registerDebugExtensions() {
   });
 }
 
-/// 状态落盘诊断钩子，release 也开着（暂不回收）。
+/// 状态落盘诊断钩子：debug 包默认开；release 包要设环境变量
+/// `PODENCO_DIAG=1` 才开（见 main() 里的调用处）。
 ///
 /// 这台机器的播放问题只在其真实运行环境里复现得出来，显示又是虚拟
 /// 适配器 + 串流，肉眼验证不可靠 —— 所以把播放器状态每秒写到临时目录，
@@ -508,8 +515,14 @@ void _registerDebugFileHooks() {
     if (stateFile.existsSync()) stateFile.deleteSync();
   } catch (_) {}
 
+  // 日志上限 2MB：长时间挂着也不会把临时目录写满，超了就从头再记
+  const maxStateLogBytes = 2 * 1024 * 1024;
+
   Timer.periodic(const Duration(seconds: 1), (_) {
     try {
+      if (stateFile.existsSync() && stateFile.lengthSync() > maxStateLogBytes) {
+        stateFile.writeAsStringSync('');
+      }
       final line = jsonEncode({
         't': DateTime.now().toIso8601String(),
         'loading': playerModel.loading,
