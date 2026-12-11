@@ -36,6 +36,24 @@ class MusicStore {
     });
   }
 
+  /// 把临时视频文件存进系统 Movies/PodencoMusic 目录。
+  ///
+  /// 和 [save] 的区别是 MediaStore collection：视频必须走 Video.Media，
+  /// 否则 mp4 会被系统音乐 App 当成一首歌扫进音乐库。
+  /// 成功返回 content:// URI（Android 10+）或绝对路径（9 及以下）。
+  static Future<String?> saveVideo({
+    required String sourcePath,
+    required String fileName,
+    required String mimeType,
+  }) async {
+    if (!isSupported) return null;
+    return _channel.invokeMethod<String>('saveToVideo', {
+      'path': sourcePath,
+      'fileName': fileName,
+      'mimeType': mimeType,
+    });
+  }
+
   /// 把一段文本写到系统「下载/PodencoMusic」目录。
   ///
   /// 歌单导出用。音频那边必须走 MediaStore.Audio，文本走 Downloads，
@@ -206,6 +224,16 @@ class MusicStore {
     if (!isSupported) return false;
     try {
       return await _channel.invokeMethod<bool>('openMusicFolder') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 打开 Movies/PodencoMusic —— B站视频归档目录。
+  static Future<bool> openVideoFolder() async {
+    if (!isSupported) return false;
+    try {
+      return await _channel.invokeMethod<bool>('openVideoFolder') ?? false;
     } catch (_) {
       return false;
     }

@@ -469,6 +469,11 @@ class _BiliVideoPageState extends State<BiliVideoPage> {
               bvid: widget.bvid,
               title: widget.title,
               author: '',
+              // 播放器已经请求过 playurl，可用档位直接给下载按钮复用，
+              // 让用户按当前视频真实支持的画质下载，而不是固定 720P。
+              qn: _qn,
+              qualities: _qualities,
+              qualityLabels: _qualityDesc,
             ),
             const Divider(height: 1),
             BiliReplySection(key: _replyKey, bvid: widget.bvid),

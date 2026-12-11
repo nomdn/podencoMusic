@@ -7,6 +7,10 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -21,6 +25,7 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import rikka.shizuku.Shizuku
 import java.io.File
+import java.nio.ByteBuffer
 
 /**
  * 把下载好的音频放进系统 Music 目录。
@@ -43,6 +48,7 @@ class MainActivity : AudioServiceActivity() {
         val fileName: String,
         val mimeType: String,
         val result: MethodChannel.Result,
+        val isVideo: Boolean = false,
     )
 
     /** 等用户点完权限弹窗后要继续的保存任务 */
@@ -61,12 +67,15 @@ class MainActivity : AudioServiceActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "saveToMusic" -> handleSave(call, result)
+                    "saveToVideo" -> handleSaveVideo(call, result)
+                    "muxDashToMp4" -> handleMuxDash(call, result)
                     "saveText" -> handleSaveText(call, result)
                     "readText" -> handleReadText(call, result)
                     "listMusic" -> result.success(listMusic())
                     "hasPermission" -> result.success(hasStoragePermission())
                     "getFreeSpace" -> result.success(getFreeSpace())
                     "openMusicFolder" -> result.success(openMusicFolder())
+                    "openVideoFolder" -> result.success(openFolderIn(Environment.DIRECTORY_MOVIES))
                     "openExportFolder" -> result.success(openFolderIn(Environment.DIRECTORY_DOWNLOADS))
                     "ensureNotificationPermission" -> {
                         ensureNotificationPermission()
@@ -129,10 +138,18 @@ class MainActivity : AudioServiceActivity() {
 
     // ── 保存 ─────────────────────────────────────────────────
 
-    private fun handleSave(call: MethodCall, result: MethodChannel.Result) {
+    private fun handleSave(call: MethodCall, result: MethodChannel.Result) =
+        startSave(call, result, isVideo = false)
+
+    /** B站视频：和音频共用校验/权限流程，只是最终落进 Movies 而不是 Music。 */
+    private fun handleSaveVideo(call: MethodCall, result: MethodChannel.Result) =
+        startSave(call, result, isVideo = true)
+
+    private fun startSave(call: MethodCall, result: MethodChannel.Result, isVideo: Boolean) {
         val sourcePath = call.argument<String>("path")
         val fileName = call.argument<String>("fileName")
-        val mimeType = call.argument<String>("mimeType") ?: "audio/mpeg"
+        val mimeType = call.argument<String>("mimeType")
+            ?: if (isVideo) "video/mp4" else "audio/mpeg"
 
         if (sourcePath.isNullOrEmpty() || fileName.isNullOrEmpty()) {
             result.error("bad_args", "path 和 fileName 不能为空", null)
@@ -143,7 +160,7 @@ class MainActivity : AudioServiceActivity() {
             return
         }
 
-        val job = PendingSave(sourcePath, fileName, mimeType, result)
+        val job = PendingSave(sourcePath, fileName, mimeType, result, isVideo)
 
         // Android 10 起，往 MediaStore 插入自己的媒体条目不需要权限
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q || hasStoragePermission()) {
@@ -195,7 +212,8 @@ class MainActivity : AudioServiceActivity() {
         } else {
             job.result.error(
                 "permission_denied",
-                "没有存储权限，无法保存到 Music 目录",
+                if (job.isVideo) "没有存储权限，无法保存到 Movies 目录"
+                else "没有存储权限，无法保存到 Music 目录",
                 null,
             )
         }
@@ -204,13 +222,147 @@ class MainActivity : AudioServiceActivity() {
     private fun runSave(job: PendingSave) {
         try {
             val location = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                saveWithMediaStore(job.sourcePath, job.fileName, job.mimeType)
+                if (job.isVideo) {
+                    saveVideoWithMediaStore(job.sourcePath, job.fileName, job.mimeType)
+                } else {
+                    saveWithMediaStore(job.sourcePath, job.fileName, job.mimeType)
+                }
             } else {
-                saveWithFile(job.sourcePath, job.fileName)
+                if (job.isVideo) {
+                    saveVideoWithFile(job.sourcePath, job.fileName, job.mimeType)
+                } else {
+                    saveWithFile(job.sourcePath, job.fileName)
+                }
             }
             job.result.success(location)
         } catch (e: Exception) {
             job.result.error("save_failed", e.message ?: "保存失败", null)
+        }
+    }
+
+    // ── B站 DASH 原生合流 ────────────────────────────────────
+
+    /**
+     * 把 B站 DASH 的视频轨和音轨合成一个 mp4。
+     *
+     * 两条轨都是已经编码好的压缩流（H.264/HEVC + AAC），这里只换容器，
+     * 不解码、不重编码：MediaExtractor 读 sample + 微秒时间戳，
+     * MediaMuxer 按时间戳交错写回一个 MPEG-4 文件。
+     *
+     * 不依赖 ffmpeg，也不用把视频字节通过 MethodChannel 搬来搬去 ——
+     * Dart 侧只传三个文件路径。
+     */
+    private fun handleMuxDash(call: MethodCall, result: MethodChannel.Result) {
+        val videoPath = call.argument<String>("videoPath")
+        val audioPath = call.argument<String>("audioPath")
+        val outputPath = call.argument<String>("outputPath")
+        if (videoPath.isNullOrEmpty() || audioPath.isNullOrEmpty() || outputPath.isNullOrEmpty()) {
+            result.error("bad_args", "videoPath / audioPath / outputPath 不能为空", null)
+            return
+        }
+        if (!File(videoPath).exists() || !File(audioPath).exists()) {
+            result.error("source_missing", "DASH 临时文件不存在", null)
+            return
+        }
+
+        try {
+            muxDashToMp4(videoPath, audioPath, outputPath)
+            result.success(outputPath)
+        } catch (e: Exception) {
+            // 中途失败别在缓存里留一个半截的 mp4
+            try {
+                File(outputPath).delete()
+            } catch (_: Exception) {
+            }
+            result.error("mux_failed", e.message ?: "原生合流失败", null)
+        }
+    }
+
+    /** 在 MediaExtractor 里按 MIME 前缀找第一条可用轨。 */
+    private fun findTrack(extractor: MediaExtractor, prefixes: List<String>): Int {
+        for (i in 0 until extractor.trackCount) {
+            val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+            if (prefixes.any { mime.startsWith(it) }) return i
+        }
+        throw IllegalStateException("没有可用的音视频轨：${prefixes.joinToString("/")}")
+    }
+
+    private fun muxDashToMp4(videoPath: String, audioPath: String, outputPath: String) {
+        val out = File(outputPath)
+        if (out.exists() && !out.delete()) {
+            throw IllegalStateException("无法覆盖输出文件：${out.absolutePath}")
+        }
+
+        val video = MediaExtractor()
+        val audio = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        try {
+            video.setDataSource(videoPath)
+            audio.setDataSource(audioPath)
+
+            // 只认 H.264 / HEVC 视频 + AAC 音频：B站下载器挑流时也优先 avc。
+            // av01 在老设备上 MediaMuxer / 解码器都可能不支持，宁可不走这条。
+            val vi = findTrack(video, listOf("video/avc", "video/hevc"))
+            val ai = findTrack(audio, listOf("audio/mp4a-latm"))
+            video.selectTrack(vi)
+            audio.selectTrack(ai)
+
+            muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val vOut = muxer.addTrack(video.getTrackFormat(vi))
+            val aOut = muxer.addTrack(audio.getTrackFormat(ai))
+            muxer.start()
+
+            // 单个 4K 视频 sample 也到不了 16MB，留足余量，免得 readSampleData 截断
+            val vBuf = ByteBuffer.allocateDirect(16 * 1024 * 1024)
+            val aBuf = ByteBuffer.allocateDirect(512 * 1024)
+            val vInfo = MediaCodec.BufferInfo()
+            val aInfo = MediaCodec.BufferInfo()
+
+            fun read(extractor: MediaExtractor, buf: ByteBuffer, info: MediaCodec.BufferInfo): Boolean {
+                info.set(0, 0, 0, 0)
+                buf.clear()
+                val size = extractor.readSampleData(buf, 0)
+                if (size < 0) return false
+                info.size = size
+                info.presentationTimeUs = extractor.sampleTime
+                info.flags = extractor.sampleFlags
+                return true
+            }
+
+            var vReady = read(video, vBuf, vInfo)
+            var aReady = read(audio, aBuf, aInfo)
+
+            // 两条轨的 sampleTime 都是微秒，直接比大小交错写，不需要换时间基
+            while (vReady || aReady) {
+                if (vReady && (!aReady || vInfo.presentationTimeUs <= aInfo.presentationTimeUs)) {
+                    vBuf.position(0)
+                    vBuf.limit(vInfo.size)
+                    muxer.writeSampleData(vOut, vBuf, vInfo)
+                    video.advance()
+                    vReady = read(video, vBuf, vInfo)
+                } else {
+                    aBuf.position(0)
+                    aBuf.limit(aInfo.size)
+                    muxer.writeSampleData(aOut, aBuf, aInfo)
+                    audio.advance()
+                    aReady = read(audio, aBuf, aInfo)
+                }
+            }
+            muxer.stop()
+        } catch (e: Exception) {
+            // start() 之后出错也要 stop，否则 release() 会留下损坏的容器
+            try {
+                muxer?.stop()
+            } catch (_: Exception) {
+            }
+            throw e
+        } finally {
+            try {
+                muxer?.release()
+            } catch (_: Exception) {
+            }
+            video.release()
+            audio.release()
         }
     }
 
@@ -275,6 +427,92 @@ class MainActivity : AudioServiceActivity() {
         contentResolver.update(uri, values, null, null)
 
         return uri.toString()
+    }
+
+    /**
+     * B站视频归档：Android 10+ 走 MediaStore.Video，落在 Movies/PodencoMusic。
+     *
+     * 和音频走不同 collection，否则系统会把 mp4 当歌曲扫进音乐库。
+     * 同名条目先删掉，重复下载不会在相册里堆出一串副本。
+     */
+    @TargetApi(Build.VERSION_CODES.Q)
+    private fun saveVideoWithMediaStore(
+        sourcePath: String,
+        fileName: String,
+        mimeType: String,
+    ): String {
+        val collection = MediaStore.Video.Media.getContentUri(
+            MediaStore.VOLUME_EXTERNAL_PRIMARY,
+        )
+        val relativePath = "${Environment.DIRECTORY_MOVIES}/$FOLDER"
+
+        contentResolver.query(
+            collection,
+            arrayOf(MediaStore.Video.Media._ID),
+            "${MediaStore.Video.Media.RELATIVE_PATH}=? AND ${MediaStore.Video.Media.DISPLAY_NAME}=?",
+            arrayOf("$relativePath/", fileName),
+            null,
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                contentResolver.delete(
+                    ContentUris.withAppendedId(collection, id),
+                    null,
+                    null,
+                )
+            }
+        }
+
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+            put(MediaStore.Video.Media.RELATIVE_PATH, relativePath)
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+
+        val uri = contentResolver.insert(collection, values)
+            ?: throw IllegalStateException("MediaStore 插入失败")
+
+        try {
+            contentResolver.openOutputStream(uri)?.use { output ->
+                File(sourcePath).inputStream().use { input -> input.copyTo(output) }
+            } ?: throw IllegalStateException("无法打开输出流")
+        } catch (e: Exception) {
+            contentResolver.delete(uri, null, null)
+            throw e
+        }
+
+        values.clear()
+        values.put(MediaStore.Video.Media.IS_PENDING, 0)
+        contentResolver.update(uri, values, null, null)
+
+        return uri.toString()
+    }
+
+    /** Android 9 及以下：直接写公共 Movies 目录，写完通知媒体库扫描。 */
+    @Suppress("DEPRECATION")
+    private fun saveVideoWithFile(
+        sourcePath: String,
+        fileName: String,
+        mimeType: String,
+    ): String {
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+            FOLDER,
+        )
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw IllegalStateException("无法创建目录：${dir.absolutePath}")
+        }
+
+        val target = File(dir, fileName)
+        File(sourcePath).copyTo(target, overwrite = true)
+        MediaScannerConnection.scanFile(
+            this,
+            arrayOf(target.absolutePath),
+            arrayOf(mimeType),
+            null,
+        )
+        return target.absolutePath
     }
 
     /**
@@ -633,7 +871,10 @@ class MainActivity : AudioServiceActivity() {
      */
     private fun openMusicFolder(): Boolean = openFolderIn(Environment.DIRECTORY_MUSIC)
 
-    /** 用 DocumentsUI 打开公共目录（Music / Download）下的 PodencoMusic 子目录 */
+    /** 用系统文件管理器打开 Movies/PodencoMusic（B站视频归档目录） */
+    private fun openVideoFolder(): Boolean = openFolderIn(Environment.DIRECTORY_MOVIES)
+
+    /** 用 DocumentsUI 打开公共目录（Music / Movie / Download）下的 PodencoMusic 子目录 */
     private fun openFolderIn(parent: String): Boolean = try {
         val uri = DocumentsContract.buildDocumentUri(
             "com.android.externalstorage.documents",

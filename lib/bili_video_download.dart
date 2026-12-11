@@ -3,10 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 import 'bili_api.dart';
+import 'music_store.dart';
 import 'web_download.dart';
 
 /// B站视频下载服务。
@@ -15,10 +17,15 @@ import 'web_download.dart';
 /// 而音频下载要写 ID3 标签、进系统音乐库，两条管线的落盘和元数据完全不同。
 ///
 /// 画质策略：
-///   · 桌面端：检测到 ffmpeg 就下 dash 音视频双轨，合成 1080P/4K；
-///     检测不到就退回 720P 单段合并流（fnval=1）。
-///   · 移动端 / Web：只用 720P 单段 —— dash 双轨在移动端没法合并，
-///     Web 的 WASM ffmpeg 又大又慢，都不值得。
+///   · 由调用方传入 qn（16/32/64/80/112/120），和播放器共用同一套 B站档位；
+///   · 桌面端：检测到 ffmpeg 就下 dash 音视频双轨，合成用户选的档位；
+///   · Android：用系统 MediaExtractor + MediaMuxer 原生合流，不依赖 ffmpeg，
+///     同样能下 DASH 高清；合流失败会明确报错，用户可以改选 720P 重试；
+///   · Web：只有合并流（fnval=1），B站硬性封顶 720P —— 选更高档服务端会
+///     降级，文件名写它实际返回的清晰度，不假装下到了 4K；
+///   · Android 落盘：先写应用缓存，完成后经 MediaStore.Video 归档到
+///     Movies/PodencoMusic，因此文件管理器 / 相册里直接可见，私有目录不残留。
+///
 /// 一次视频下载的状态。
 enum BiliVideoDownloadStatus { idle, running, done, failed }
 
@@ -40,6 +47,40 @@ class BiliVideoDownloadState {
 
   /// 实际画质文案（"720P" / "1080P" / "4K"），完成后给用户看
   final String qualityLabel;
+}
+
+/// Android 原生 DASH 合流：MediaExtractor + MediaMuxer。
+///
+/// 和 MusicStore 共用同一个 MethodChannel，只是方法不同。这里只传文件路径，
+/// 视频字节不经过 MethodChannel —— 几十 MB 的 sample 过桥会非常慢。
+class VideoMuxer {
+  static const _channel = MethodChannel('com.mint.podencomusic/storage');
+
+  static bool get isSupported => !kIsWeb && Platform.isAndroid;
+
+  static Future<bool> muxToMp4({
+    required String videoPath,
+    required String audioPath,
+    required String outputPath,
+  }) async {
+    if (!isSupported) return false;
+    try {
+      return await _channel.invokeMethod<bool>('muxDashToMp4', {
+            'videoPath': videoPath,
+            'audioPath': audioPath,
+            'outputPath': outputPath,
+          }) ??
+          false;
+    } catch (e) {
+      debugPrint('[bili-video-download] 原生合流失败：$e');
+      return false;
+    }
+  }
+}
+
+/// 原生合流失败时抛出的内部信号：外层收到后用合并流重试一次。
+class _MuxFallback implements Exception {
+  const _MuxFallback();
 }
 
 class BiliVideoDownloader extends ChangeNotifier {
@@ -88,31 +129,65 @@ class BiliVideoDownloader extends ChangeNotifier {
   }
 
   /// 下载一个视频。返回最终文件路径，失败返回 null。
+  ///
+  /// [qn] 是 B站清晰度 id，缺省 720P。调用方传的值服务端给不到时会自动
+  /// 降档，[BiliVideoDownloadState.qualityLabel] 写的是实际拿到的档位。
   Future<String?> download(
     String bvid, {
     String title = '',
     String author = '',
+    int qn = 64,
+
+    /// 内部重试用：强制走 B站合并流（720P），不再尝试 DASH 合流。
+    bool forceMuxed = false,
   }) async {
     if (_states[bvid]?.status == BiliVideoDownloadStatus.running) return null;
     _cancelled.remove(bvid);
     _publish(bvid, const BiliVideoDownloadState(status: BiliVideoDownloadStatus.running));
 
     try {
+      final wantedQn = qn > 0 ? qn : 64;
       final ffmpeg = await ffmpegPath();
-      final highQuality = ffmpeg != null;
+      // Android 用原生 MediaMuxer，不需要系统装 ffmpeg 也能下 DASH 高清
+      final canDash = !forceMuxed && (ffmpeg != null || VideoMuxer.isSupported);
 
-      String url;
-      String label;
-      String? audioUrl; // 非 null 表示走 dash 双轨，需要合并
-      if (highQuality) {
-        final dash = await BiliApi.dashStreams(bvid, preferQn: 120);
-        url = dash.videoUrls.first;
-        audioUrl = dash.audioUrls.first;
-        label = _qualityLabel(dash.quality);
+      late String url;
+      late String label;
+      String? audioUrl; // 非 null 表示走 dash 双轨，需要合流
+
+      // 合并流：Web 上 videoStream 已包好反代（浏览器设不了 Referer）。
+      // forceMuxed 保证和播放器那条 DASH 路径分开 —— 下载只有单段，
+      // DASH 视频轨没声音，合不了就不能用。
+      Future<({String url, String label})> muxedStream() async {
+        final stream = await BiliApi.videoStream(
+          bvid,
+          qn: wantedQn,
+          forceMuxed: true,
+        );
+        return (
+          url: stream.url,
+          label: _qualityLabel(stream.quality > 0 ? stream.quality : wantedQn),
+        );
+      }
+
+      if (canDash) {
+        try {
+          final dash = await BiliApi.dashStreams(bvid, preferQn: wantedQn);
+          url = dash.videoUrls.first;
+          audioUrl = dash.audioUrls.first;
+          label = _qualityLabel(dash.quality > 0 ? dash.quality : wantedQn);
+        } catch (e) {
+          // DASH 拿不到（未登录 / 视频本身没有分流）时别直接判失败，
+          // 退回 B站合并流，至少 720P 还能下。
+          debugPrint('[bili-video-download] DASH 不可用，回退合并流：$e');
+          final muxed = await muxedStream();
+          url = muxed.url;
+          label = muxed.label;
+        }
       } else {
-        // 720P 合并流：Web 上 videoStream 已包好反代（浏览器设不了 Referer）
-        url = (await BiliApi.videoStream(bvid)).url;
-        label = '720P';
+        final muxed = await muxedStream();
+        url = muxed.url;
+        label = muxed.label;
       }
 
       // 文件名主干（清理非法字符）
@@ -135,9 +210,17 @@ class BiliVideoDownloader extends ChangeNotifier {
           onProgress: (p) => _publishProgress(bvid, p),
         );
       } else {
-        final dir = await _targetDir();
+        // Android 不能直接用 dart:io 写公共目录，先落缓存再交给 MediaStore；
+        // 桌面端维持原来的「下载目录/PodencoMusic」直写。
+        final archiveToMediaStore = MusicStore.isSupported;
+        final dir = archiveToMediaStore
+            ? await getTemporaryDirectory()
+            : await _targetDir();
         final target = File('${dir.path}${Platform.pathSeparator}$fileName');
-        if (await target.exists() && await target.length() > 64 * 1024) {
+
+        if (!archiveToMediaStore &&
+            await target.exists() &&
+            await target.length() > 64 * 1024) {
           _publish(bvid, BiliVideoDownloadState(
             status: BiliVideoDownloadStatus.done,
             progress: 1,
@@ -148,32 +231,70 @@ class BiliVideoDownloader extends ChangeNotifier {
         }
 
         final highAudio = audioUrl;
-        if (highAudio != null && ffmpeg != null) {
-          // 下视频轨和音轨两份临时文件，再用 ffmpeg -c copy 合并（不重编码，快）
-          final tempDir = await Directory.systemTemp.createTemp('podenco_vid_');
-          try {
-            final videoFile = File('${tempDir.path}${Platform.pathSeparator}video.m4s');
-            final audioFile = File('${tempDir.path}${Platform.pathSeparator}audio.m4s');
-            await _streamToFile(url, videoFile, bvid, 0.5);
-            if (_isCancelled(bvid)) return null;
-            await _streamToFile(highAudio, audioFile, bvid, 0.5, offset: 0.5);
-            if (_isCancelled(bvid)) return null;
-            await _mergeWithFfmpeg(
-              ffmpeg,
-              videoFile.path,
-              audioFile.path,
-              target.path,
-            );
-          } finally {
+        try {
+          if (highAudio != null && canDash) {
+            // 下视频轨和音轨两份临时文件，再合成一个 mp4（不重编码，快）
+            final tempDir = await Directory.systemTemp.createTemp('podenco_vid_');
             try {
-              await tempDir.delete(recursive: true);
+              final videoFile = File('${tempDir.path}${Platform.pathSeparator}video.m4s');
+              final audioFile = File('${tempDir.path}${Platform.pathSeparator}audio.m4s');
+              await _streamToFile(url, videoFile, bvid, 0.5);
+              if (_isCancelled(bvid)) return null;
+              await _streamToFile(highAudio, audioFile, bvid, 0.5, offset: 0.5);
+              if (_isCancelled(bvid)) return null;
+
+              if (ffmpeg != null) {
+                await _mergeWithFfmpeg(
+                  ffmpeg,
+                  videoFile.path,
+                  audioFile.path,
+                  target.path,
+                );
+              } else {
+                // Android：系统是 MediaExtractor + MediaMuxer，合流结果直接
+                // 写 target，后面照旧交给 MediaStore 归档进 Movies。
+                final ok = await VideoMuxer.muxToMp4(
+                  videoPath: videoFile.path,
+                  audioPath: audioFile.path,
+                  outputPath: target.path,
+                );
+                if (!ok) {
+                  // MediaExtractor 在部分 ROM 上读不了 fMP4；不是用户选错，
+                  // 外层改用合并流重试一次，别让用户自己再点一遍。
+                  throw const _MuxFallback();
+                }
+              }
+            } finally {
+              try {
+                await tempDir.delete(recursive: true);
+              } catch (_) {}
+            }
+          } else {
+            // 720P 单段：直接流式写
+            await _streamToFile(url, target, bvid, 1);
+          }
+
+          if (archiveToMediaStore) {
+            final saved = await MusicStore.saveVideo(
+              sourcePath: target.path,
+              fileName: fileName,
+              mimeType: 'video/mp4',
+            );
+            if (saved == null) {
+              throw const BiliException('归档至影片库失败');
+            }
+            location = saved;
+          } else {
+            location = target.path;
+          }
+        } finally {
+          // 归档完（或失败后）都别在应用缓存里留一份视频副本
+          if (archiveToMediaStore) {
+            try {
+              if (await target.exists()) await target.delete();
             } catch (_) {}
           }
-        } else {
-          // 720P 单段：直接流式写
-          await _streamToFile(url, target, bvid, 1);
         }
-        location = target.path;
       }
 
       _publish(bvid, BiliVideoDownloadState(
@@ -183,6 +304,15 @@ class BiliVideoDownloader extends ChangeNotifier {
         qualityLabel: label,
       ));
       return location;
+    } on _MuxFallback {
+      _publish(bvid, const BiliVideoDownloadState());
+      return download(
+        bvid,
+        title: title,
+        author: author,
+        qn: qn,
+        forceMuxed: true,
+      );
     } on BiliException catch (e) {
       _fail(bvid, e.message);
       return null;
