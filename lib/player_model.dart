@@ -108,6 +108,10 @@ class PlayerModel extends ChangeNotifier {
   int _sourceCandidateIndex = 0;
   Map<String, String>? _sourceHeaders;
 
+  /// 正在加载的这一首的详情。[_detail] 要等开播成功才赋值，
+  /// 换源重试成功时用它把状态补齐（见 [_retrySource]）。
+  SongDetail? _loadingDetail;
+
   /// 换源重试的防抖：一次打开失败播放器会连报好几行错误，
   /// 不挡住就会连着跳好几个候选地址。
   bool _retrying = false;
@@ -298,6 +302,8 @@ class PlayerModel extends ChangeNotifier {
   }
 
   Future<void> stop() async {
+    // 和暂停 / 切歌一样，停之前先把听到哪落盘，不等 5 秒节流
+    _flushProgressNow();
     await _engine.stop();
     _playing = false;
     _position = Duration.zero;
@@ -384,15 +390,33 @@ class PlayerModel extends ChangeNotifier {
     if (_retrying) return;
     final track = current;
     if (track == null || _sourceCandidates.isEmpty) return;
+    // 记下这是哪一轮加载的错误：换源期间用户切了歌，旧歌的候选地址
+    // 不能再拿去 open / play，否则会和新一轮 _load 抢播放器。
+    final seq = _loadSeq;
+    final candidates = _sourceCandidates;
+    final headers = _sourceHeaders;
 
-    if (_sourceCandidateIndex + 1 < _sourceCandidates.length) {
+    if (_sourceCandidateIndex + 1 < candidates.length) {
       _retrying = true;
       _sourceCandidateIndex++;
-      final url = _sourceCandidates[_sourceCandidateIndex];
+      final url = candidates[_sourceCandidateIndex];
       debugPrint('[AUDIO] 换候选地址 #$_sourceCandidateIndex：$message');
       try {
-        await _engine.open(url, headers: _sourceHeaders);
+        await _engine.open(url, headers: headers);
+        if (seq != _loadSeq) return;
         await _engine.play();
+        if (seq != _loadSeq) return;
+        // 换源成功：清掉错误。_load 已经因报错退出（_loading 为 false）时，
+        // 它没走完的状态也在这里补齐，否则进度不记、这首也不进历史；
+        // _load 还在跑的话它自己会走完，这里不重复记。
+        _error = null;
+        if (_detail == null && !_loading && _loadingDetail != null) {
+          _detail = _loadingDetail;
+          _playingCid = track.cid;
+          historyModel.record(track);
+        }
+        _playing = true;
+        notifyListeners();
       } catch (e) {
         debugPrint('[AUDIO] 候选地址打开失败：$e');
       } finally {
@@ -463,6 +487,7 @@ class PlayerModel extends ChangeNotifier {
     _lyrics = const [];
     _lyricIndex = -1;
     _detail = null;
+    _loadingDetail = null;
     notifyListeners();
 
     try {
@@ -512,6 +537,7 @@ class PlayerModel extends ChangeNotifier {
       _sourceCandidates = candidates;
       _sourceCandidateIndex = 0;
       _sourceHeaders = headers;
+      _loadingDetail = detail;
 
       await _engine.open(candidates.first, headers: headers);
       if (seq != _loadSeq) return;
@@ -604,8 +630,11 @@ class PlayerModel extends ChangeNotifier {
   /// 与事件流并存 —— 事件到得早就被去重跳过，事件丢了就由这里救场。
   Future<void> _pollPosition() async {
     if (!hasTrack || _loading) return;
+    // 请求发出后用户可能已经切歌：旧轮的结果回来时不能写到新歌头上
+    final seq = _loadSeq;
     try {
       final position = await _engine.position();
+      if (seq != _loadSeq || _loading) return;
       if (position == null || position == _position) return;
       _position = position;
       _syncLyricIndex();
@@ -627,8 +656,11 @@ class PlayerModel extends ChangeNotifier {
       return;
     }
     _probingDuration = true;
+    final seq = _loadSeq;
     try {
       final d = await _engine.duration();
+      // 切歌后才回来的是上一首的时长，丢掉
+      if (seq != _loadSeq) return;
       if (_duration == Duration.zero && d != null && d > Duration.zero) {
         _duration = d;
         notifyListeners();
